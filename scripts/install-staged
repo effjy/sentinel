@@ -1,0 +1,235 @@
+#!/bin/sh
+# Activate a manifest-verified, root-owned install payload through Type=notify,
+# restoring the prior files/service state if readiness or health checks fail.
+set -eu
+
+fail() { echo "sentinel install: $*" >&2; exit 1; }
+[ "$(/usr/bin/id -u)" -eq 0 ] || fail "run this activation step through sudo"
+preflight_only=0
+if [ "$#" -eq 2 ] && [ "$1" = "--preflight-only" ]; then
+    preflight_only=1
+    shift
+fi
+[ "$#" -eq 1 ] || fail "usage: sentinel-install-staged [--preflight-only] <root-owned-stage>"
+stage=$(/usr/bin/realpath -e -- "$1") || fail "staging directory does not exist"
+case "$stage" in
+    /var/lib/sentinel/install-staging/*) ;;
+    *) fail "stage must be below /var/lib/sentinel/install-staging" ;;
+esac
+
+validate_root_path() {
+    checked=$1
+    while :; do
+        owner=$(/usr/bin/stat -Lc '%u' -- "$checked")
+        mode=$(/usr/bin/stat -Lc '%a' -- "$checked")
+        [ "$owner" = 0 ] || fail "stage path is not root-owned: $checked"
+        group_digit=${mode%?}; group_digit=${group_digit#${group_digit%?}}
+        other_digit=${mode#${mode%?}}
+        [ $((group_digit & 2)) -eq 0 ] && [ $((other_digit & 2)) -eq 0 ] ||
+            fail "stage path is group/world writable: $checked"
+        [ "$checked" = / ] && break
+        checked=$(/usr/bin/dirname -- "$checked")
+    done
+}
+validate_root_path "$stage"
+[ -f "$stage/MANIFEST.sha256" ] && [ ! -L "$stage/MANIFEST.sha256" ] ||
+    fail "missing or unsafe payload manifest"
+[ "$(/usr/bin/stat -Lc '%u' -- "$stage/MANIFEST.sha256")" = 0 ] ||
+    fail "payload manifest is not root-owned"
+(
+    cd "$stage"
+    /usr/bin/sha256sum -c MANIFEST.sha256
+) >/dev/null || fail "payload manifest verification failed"
+
+required="
+/usr/local/bin/sentinel
+/usr/local/sbin/sentinel-daemon
+/usr/local/sbin/sentinel-install-bundle
+/usr/local/libexec/sentinel-monitor
+/usr/local/libexec/sentinel-install-staged
+/usr/local/libexec/sentinel-export-provenance-replay
+/usr/share/applications/sentinel.desktop
+/usr/share/icons/hicolor/scalable/apps/sentinel.svg
+/etc/systemd/system/sentinel-daemon.service
+/etc/systemd/system/sentinel-monitor.service
+/etc/sentinel/sentinel.conf
+/etc/sentinel/rules.conf
+/usr/share/sentinel/sentinel-preflight.nft
+"
+optional="/usr/share/icons/hicolor/256x256/apps/sentinel.png"
+
+validate_staged() {
+    relative=$1
+    source=$stage$relative
+    [ ! -L "$source" ] && [ -f "$source" ] ||
+        fail "missing or unsafe staged file: $relative"
+    owner=$(/usr/bin/stat -Lc '%u' -- "$source")
+    mode=$(/usr/bin/stat -Lc '%a' -- "$source")
+    [ "$owner" = 0 ] || fail "staged file is not root-owned: $relative"
+    group_digit=${mode%?}; group_digit=${group_digit#${group_digit%?}}
+    other_digit=${mode#${mode%?}}
+    [ $((group_digit & 2)) -eq 0 ] && [ $((other_digit & 2)) -eq 0 ] ||
+        fail "staged file is group/world writable: $relative"
+}
+for relative in $required; do validate_staged "$relative"; done
+[ ! -e "$stage$optional" ] || validate_staged "$optional"
+
+# Verify the unit parser against the staged daemon path before replacing files.
+preflight_dir=$(/usr/bin/mktemp -d /tmp/sentinel-install-preflight.XXXXXX)
+backup_dir=""
+mutated=0
+committed=0
+was_active=0
+installed=""
+
+rollback() {
+    trap - EXIT HUP INT TERM
+    [ "$mutated" -eq 1 ] || return 0
+    echo "sentinel install: health check failed; restoring previous installation" >&2
+    /usr/bin/systemctl stop sentinel-daemon.service >/dev/null 2>&1 || true
+    for target in $installed; do
+        if [ -e "$backup_dir$target" ] || [ -L "$backup_dir$target" ]; then
+            /usr/bin/cp -a -- "$backup_dir$target" "$target"
+        else
+            /usr/bin/rm -f -- "$target"
+        fi
+    done
+    /usr/bin/systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "$was_active" -eq 1 ]; then
+        /usr/bin/timeout 40 /usr/bin/systemctl start sentinel-daemon.service ||
+            echo "sentinel install: CRITICAL: restored service did not become ready" >&2
+    else
+        /usr/sbin/nft delete table inet sentinel >/dev/null 2>&1 || true
+    fi
+}
+
+cleanup() {
+    status=$?
+    if [ "$committed" -ne 1 ]; then rollback; fi
+    if [ -n "$backup_dir" ] && [ "$committed" -ne 1 ]; then
+        /usr/bin/rm -rf -- "$backup_dir"
+    fi
+    /usr/bin/rm -rf -- "$preflight_dir"
+    exit "$status"
+}
+trap cleanup EXIT HUP INT TERM
+
+/usr/bin/sed "s|/usr/local/sbin/sentinel-daemon|$stage/usr/local/sbin/sentinel-daemon|g" \
+    "$stage/etc/systemd/system/sentinel-daemon.service" \
+    > "$preflight_dir/sentinel-daemon.service"
+/usr/bin/sed "s|/usr/local/libexec/sentinel-monitor|$stage/usr/local/libexec/sentinel-monitor|g" \
+    "$stage/etc/systemd/system/sentinel-monitor.service" \
+    > "$preflight_dir/sentinel-monitor.service"
+/usr/bin/systemd-analyze verify "$preflight_dir/sentinel-daemon.service" \
+    "$preflight_dir/sentinel-monitor.service" || fail "systemd unit preflight failed"
+preflight_table=sentinel_preflight_$$
+/usr/bin/sed "s|sentinel_preflight|$preflight_table|g" \
+    "$stage/usr/share/sentinel/sentinel-preflight.nft" > "$preflight_dir/policy.nft"
+/usr/sbin/nft --check --file "$preflight_dir/policy.nft" ||
+    fail "nftables transaction preflight failed"
+if [ "$preflight_only" -eq 1 ]; then
+    committed=1
+    echo "sentinel install: staged unit and nftables preflight passed"
+    exit 0
+fi
+
+/usr/bin/systemctl is-active --quiet sentinel-daemon.service && was_active=1 || true
+/usr/bin/install -d -m 0700 /var/lib/sentinel /var/lib/sentinel/rollback
+stamp=$(/usr/bin/date -u +%Y%m%dT%H%M%SZ)
+backup_dir=/var/lib/sentinel/rollback/${stamp}-$$
+/usr/bin/install -d -m 0700 "$backup_dir"
+
+# Preserve all policy/identity state before the new daemon can migrate or update
+# it. Add every path to the rollback set so files newly created by a failed
+# activation are removed when the previous installation did not have them.
+for target in /etc/sentinel/sentinel.conf /etc/sentinel/rules.conf \
+              /etc/sentinel/marks.conf /etc/sentinel/policy.conf \
+              /etc/sentinel/.marks-required \
+              /etc/sentinel/.starter-policy-1.8.2 \
+              /etc/sentinel/.policy-uncertain; do
+    installed="$installed $target"
+    if [ -e "$target" ] || [ -L "$target" ]; then
+        [ ! -L "$target" ] && [ -f "$target" ] || fail "unsafe installed path: $target"
+        /usr/bin/mkdir -p -- "$backup_dir$(/usr/bin/dirname -- "$target")"
+        /usr/bin/cp -a -- "$target" "$backup_dir$target"
+    fi
+done
+
+# Managed installation files are snapshotted before replacement so a failed or
+# later-regressed activation can restore a complete last-known-good install.
+install_one() {
+    mode=$1
+    target=$2
+    source=$stage$target
+    if [ -e "$target" ] || [ -L "$target" ]; then
+        [ ! -L "$target" ] && [ -f "$target" ] || fail "unsafe installed path: $target"
+        /usr/bin/mkdir -p -- "$backup_dir$(/usr/bin/dirname -- "$target")"
+        /usr/bin/cp -a -- "$target" "$backup_dir$target"
+    fi
+    /usr/bin/install -D -m "$mode" -- "$source" "$target"
+    installed="$installed $target"
+    mutated=1
+}
+
+install_one 0755 /usr/local/bin/sentinel
+install_one 0755 /usr/local/sbin/sentinel-daemon
+install_one 0755 /usr/local/sbin/sentinel-install-bundle
+install_one 0755 /usr/local/libexec/sentinel-monitor
+install_one 0755 /usr/local/libexec/sentinel-install-staged
+install_one 0755 /usr/local/libexec/sentinel-export-provenance-replay
+install_one 0644 /usr/share/applications/sentinel.desktop
+install_one 0644 /usr/share/icons/hicolor/scalable/apps/sentinel.svg
+[ ! -e "$stage$optional" ] || install_one 0644 "$optional"
+install_one 0644 /etc/systemd/system/sentinel-daemon.service
+install_one 0644 /etc/systemd/system/sentinel-monitor.service
+install_one 0644 /usr/share/sentinel/sentinel-preflight.nft
+
+# Configuration and policy are initialized once and never overwritten here.
+if [ ! -e /etc/sentinel/sentinel.conf ]; then install_one 0644 /etc/sentinel/sentinel.conf; fi
+if [ ! -e /etc/sentinel/rules.conf ]; then install_one 0600 /etc/sentinel/rules.conf; fi
+
+[ ! -x /usr/bin/gtk-update-icon-cache ] ||
+    /usr/bin/gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+[ ! -x /usr/bin/update-desktop-database ] ||
+    /usr/bin/update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+
+# Authenticate the last-known-good snapshot before activating the replacement.
+# snapshot.meta also makes a first-install snapshot non-empty and records enough
+# context for an operator to understand what is being restored.
+{
+    echo "created_utc=$(/usr/bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "previous_service_active=$was_active"
+} > "$backup_dir/snapshot.meta"
+/usr/bin/chmod 0600 "$backup_dir/snapshot.meta"
+(
+    cd "$backup_dir"
+    /usr/bin/find . -type f ! -name SHA256SUMS -print0 | /usr/bin/sort -z |
+        /usr/bin/xargs -0 -r /usr/bin/sha256sum > SHA256SUMS
+)
+/usr/bin/chmod 0600 "$backup_dir/SHA256SUMS"
+
+/usr/bin/systemctl daemon-reload
+/usr/bin/systemctl reset-failed sentinel-daemon.service sentinel-monitor.service || true
+/usr/bin/timeout 40 /usr/bin/systemctl restart sentinel-daemon.service
+/usr/bin/timeout 5 /usr/local/sbin/sentinel-daemon --health
+# The daemon Wants the Type=notify monitor, but daemon readiness can complete
+# while the monitor's start job is still activating. Join that existing job so
+# the health check tests the settled service state instead of racing it.
+/usr/bin/timeout 40 /usr/bin/systemctl start sentinel-monitor.service
+/usr/bin/systemctl is-active --quiet sentinel-monitor.service
+/usr/sbin/nft list table inet sentinel >/dev/null
+/usr/bin/systemctl enable sentinel-daemon.service >/dev/null
+committed=1
+
+# Keep recovery storage bounded. The newest three authenticated snapshots are
+# sufficient for staged rollback while preventing unbounded binary accumulation.
+keep=0
+/usr/bin/find /var/lib/sentinel/rollback -mindepth 1 -maxdepth 1 -type d \
+    -printf '%T@ %p\n' | /usr/bin/sort -nr | /usr/bin/cut -d' ' -f2- | \
+while IFS= read -r old_snapshot; do
+    keep=$((keep + 1))
+    if [ "$keep" -gt 3 ]; then /usr/bin/rm -rf -- "$old_snapshot"; fi
+done
+
+echo "sentinel install: activation and health checks passed"
+echo "sentinel install: rollback snapshot retained at $backup_dir"

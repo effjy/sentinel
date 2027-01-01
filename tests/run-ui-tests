@@ -1,0 +1,12 @@
+#!/bin/sh
+# Keep simulated events, GTK preferences and clipboard operations off the live desktop.
+set -eu
+ulimit -c 0
+test_dir=$(mktemp -d /tmp/sentinel-ui-test.XXXXXXXX)
+trap 'rm -rf -- "$test_dir"' EXIT
+export HOME="$test_dir" XDG_RUNTIME_DIR="$test_dir" DBUS_SESSION_BUS_ADDRESS="unix:path=$test_dir/no-bus"
+export GTK_A11Y=none GSK_RENDERER=cairo GDK_BACKEND=x11 GSETTINGS_BACKEND=memory GDK_DEBUG=no-portals
+export G_DEBUG=fatal-criticals GIO_USE_VFS=local SENTINEL_UI_TEST=1
+for test_bin do
+    xvfb-run -a -s '-screen 0 1366x768x24' "$test_bin"
+done

@@ -1,0 +1,655 @@
+#!/bin/sh
+set -eu
+
+fail() { echo "firewall integration: $*" >&2; exit 1; }
+
+validate_artifact() {
+    artifact=$1
+    [ ! -L "$artifact" ] && [ -f "$artifact" ] && [ -x "$artifact" ] ||
+        fail "unsafe test artifact: $artifact"
+    [ "$(/usr/bin/stat -Lc '%u' -- "$artifact")" = "$SUDO_UID" ] ||
+        fail "test artifact has wrong owner: $artifact"
+    mode=$(/usr/bin/stat -Lc '%a' -- "$artifact")
+    group_digit=${mode%?}; group_digit=${group_digit#${group_digit%?}}
+    other_digit=${mode#${mode%?}}
+    [ $((group_digit & 2)) -eq 0 ] && [ $((other_digit & 2)) -eq 0 ] ||
+        fail "test artifact is group/world writable: $artifact"
+}
+
+if [ "${1-}" != "--inside" ]; then
+    [ "$(/usr/bin/id -u)" -eq 0 ] || fail "run through sudo after make firewall-integration-build"
+    case "${SUDO_UID-}" in ''|0|*[!0-9]*) fail "missing unprivileged SUDO_UID" ;; esac
+    [ "$#" -eq 2 ] || fail "usage: sudo -- tests/run-firewall-integration <daemon> <peer>"
+    daemon=$(/usr/bin/realpath -e -- "$1")
+    peer=$(/usr/bin/realpath -e -- "$2")
+    validate_artifact "$daemon"
+    validate_artifact "$peer"
+    host_net=$(/usr/bin/readlink /proc/self/ns/net)
+    SENTINEL_RUN_BENCHMARK=${SENTINEL_RUN_BENCHMARK:-0}
+    case "$SENTINEL_RUN_BENCHMARK" in 0|1) ;; *) fail "invalid SENTINEL_RUN_BENCHMARK" ;; esac
+    export SENTINEL_TEST_HOST_NET="$host_net" SENTINEL_RUN_BENCHMARK SUDO_UID
+    exec /usr/bin/unshare --mount --net --pid --fork --kill-child \
+        --mount-proc --propagation private -- "$0" --inside "$daemon" "$peer"
+fi
+
+shift
+[ "$#" -eq 2 ] || fail "invalid inner invocation"
+daemon_source=$1
+peer_source=$2
+current_net=$(/usr/bin/readlink /proc/self/ns/net)
+[ "$current_net" != "${SENTINEL_TEST_HOST_NET-}" ] ||
+    fail "network namespace isolation guard failed"
+
+daemon_pid="" peer_guard="" peer_server="" loop_server="" controller_pid=""
+ftp_control_server="" ftp_data_server_a="" ftp_data_server_b=""
+benchmark_udp_server=""
+dormant_pid=""
+load_pids=""
+migration_started_ns=0 migration_finished_ns=0 prompt_burst_elapsed_ns=0
+cleanup() {
+    trap - EXIT HUP INT TERM
+    [ -z "$controller_pid" ] || /usr/bin/kill "$controller_pid" 2>/dev/null || true
+    [ -z "$dormant_pid" ] || /usr/bin/kill "$dormant_pid" 2>/dev/null || true
+    for pid in $load_pids; do /usr/bin/kill "$pid" 2>/dev/null || true; done
+    [ -z "$daemon_pid" ] || /usr/bin/kill -TERM "$daemon_pid" 2>/dev/null || true
+    [ -z "$peer_server" ] || /usr/bin/kill "$peer_server" 2>/dev/null || true
+    [ -z "$loop_server" ] || /usr/bin/kill "$loop_server" 2>/dev/null || true
+    [ -z "$ftp_control_server" ] || /usr/bin/kill "$ftp_control_server" 2>/dev/null || true
+    [ -z "$ftp_data_server_a" ] || /usr/bin/kill "$ftp_data_server_a" 2>/dev/null || true
+    [ -z "$ftp_data_server_b" ] || /usr/bin/kill "$ftp_data_server_b" 2>/dev/null || true
+    [ -z "$benchmark_udp_server" ] || /usr/bin/kill "$benchmark_udp_server" 2>/dev/null || true
+    [ -z "$peer_guard" ] || /usr/bin/kill "$peer_guard" 2>/dev/null || true
+    /usr/sbin/nft delete table inet sentinel >/dev/null 2>&1 || true
+    /usr/sbin/nft delete table inet sentinel_pretrack >/dev/null 2>&1 || true
+    /usr/sbin/nft delete table inet sentinel_related >/dev/null 2>&1 || true
+}
+trap cleanup EXIT HUP INT TERM
+
+# These mounts exist only in this mount namespace. The daemon cannot touch the
+# host socket, rule store, or audit log even if a test fails halfway through
+# startup.
+/usr/bin/mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
+/usr/bin/mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /etc/sentinel
+/usr/bin/mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /var/lib
+/usr/bin/mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /var/log
+# Diagnostics must never inspect the installed daemon's pins. This suite keeps
+# eBPF disabled, but its private bpffs also proves that disabled status is
+# reported without borrowing state from the host firewall.
+/usr/bin/mount -t bpf -o mode=0700 bpf /sys/fs/bpf
+/usr/bin/install -m 0755 -- "$daemon_source" /run/sentinel-daemon
+/usr/bin/install -m 0755 -- "$peer_source" /run/controller
+for name in peer client-preactive client-once client-scoped client-global \
+            client-deny client-disconnect client-timeout client-load \
+            client-revoke client-restart client-dormant ftp-control ftp-data; do
+    /usr/bin/install -m 0755 -- "$peer_source" "/run/$name"
+done
+if [ "${SENTINEL_RUN_BENCHMARK-0}" -eq 1 ]; then
+    for name in client-benchmark-saved client-benchmark-prompt client-benchmark-churn; do
+        /usr/bin/install -m 0755 -- "$peer_source" "/run/$name"
+    done
+fi
+printf '# isolated integration rule store\n' > /etc/sentinel/rules.conf
+/usr/bin/sha256sum /run/client-preactive > /run/client-preactive.sha256
+preactive_hash=$(/usr/bin/cut -d ' ' -f 1 /run/client-preactive.sha256)
+printf 'allow %s * * 0 /run/client-preactive\n' "$preactive_hash" >> /etc/sentinel/rules.conf
+/usr/bin/chmod 0644 /etc/sentinel/rules.conf
+
+# A systemd sandbox/configuration error before the first generation commit is
+# fail-closed, but it has not made durable policy ambiguous and must not poison
+# a safe recovery with .policy-uncertain. This reproduces the original 1.9.6
+# activation failure entirely inside the private mount/network namespaces.
+/usr/bin/mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /etc/sentinel
+/usr/bin/touch /etc/sentinel/rules.conf
+/usr/bin/chmod 0600 /etc/sentinel/rules.conf
+/usr/bin/mount -o remount,ro /var/lib
+if SENTINEL_ALLOW_UID=65534 SENTINEL_CONTROLLER_EXE=/run/controller \
+   SENTINEL_MONITOR_EXE=/run/controller SENTINEL_DISABLE_BPF=1 \
+   SENTINEL_DISABLE_EXEC_WATCH=1 SENTINEL_DISABLE_AUTH_WATCH=1 \
+   SENTINEL_DISABLE_POSTURE=1 \
+       /run/sentinel-daemon >/run/read-only-state.log 2>&1; then
+    fail "daemon started without a writable generation StateDirectory"
+fi
+/usr/bin/mount -o remount,rw /var/lib
+/usr/bin/grep -q 'could not create policy generation directory: Read-only file system' \
+    /run/read-only-state.log || fail "read-only generation failure was not explicit"
+[ ! -e /etc/sentinel/.policy-uncertain ] ||
+    fail "pre-commit StateDirectory failure created policy uncertainty"
+/usr/sbin/nft delete table inet sentinel >/dev/null 2>&1 || true
+/usr/bin/umount /etc/sentinel
+echo "  PASS pre-commit read-only state failure does not poison recovery"
+
+# Create a second, equally isolated namespace for the echo peers. There is no
+# default route in either namespace; only this veth pair and loopback exist.
+/usr/bin/unshare --net --fork --kill-child /bin/sh -c \
+    'echo $$ > /run/sentinel-peer.pid; exec /usr/bin/sleep 3600' &
+peer_guard=$!
+for attempt in $(/usr/bin/seq 1 100); do
+    [ -s /run/sentinel-peer.pid ] && break
+    /usr/bin/sleep 0.02
+done
+[ -s /run/sentinel-peer.pid ] || fail "peer namespace did not start"
+peer_net_pid=$(/usr/bin/cat /run/sentinel-peer.pid)
+
+/usr/sbin/ip link set lo up
+/usr/sbin/ip link add sentinel-client type veth peer name sentinel-peer
+/usr/sbin/ip link set sentinel-peer netns "$peer_net_pid"
+/usr/sbin/ip address add 192.0.2.1/24 dev sentinel-client
+/usr/sbin/ip -6 address add fd00:51::1/64 dev sentinel-client nodad
+/usr/sbin/ip link set sentinel-client up
+/usr/bin/nsenter -t "$peer_net_pid" -n /usr/sbin/ip link set lo up
+/usr/bin/nsenter -t "$peer_net_pid" -n /usr/sbin/ip address add 192.0.2.2/24 dev sentinel-peer
+/usr/bin/nsenter -t "$peer_net_pid" -n /usr/sbin/ip -6 address add fd00:51::2/64 dev sentinel-peer nodad
+/usr/bin/nsenter -t "$peer_net_pid" -n /usr/sbin/ip link set sentinel-peer up
+
+/usr/bin/nsenter -t "$peer_net_pid" -n /run/peer server 443 &
+peer_server=$!
+/run/peer server 53 &
+loop_server=$!
+peer_ready=0
+for attempt in $(/usr/bin/seq 1 100); do
+    if /run/client-preactive client tcp 4 192.0.2.2 443 0 500 >/dev/null 2>&1 &&
+       /run/client-preactive client udp 6 fd00:51::2 443 0 500 >/dev/null 2>&1; then
+        peer_ready=1
+        break
+    fi
+    /usr/bin/kill -0 "$peer_server" 2>/dev/null || fail "peer echo server exited"
+    /usr/bin/sleep 0.05
+done
+[ "$peer_ready" -eq 1 ] || fail "peer echo server did not become ready"
+
+start_daemon() {
+    /usr/bin/rm -f /run/notify.sock /run/notify.message
+    /run/peer notify /run/notify.sock > /run/notify.message &
+    notify_pid=$!
+    for attempt in $(/usr/bin/seq 1 100); do
+        [ -S /run/notify.sock ] && break
+        /usr/bin/kill -0 "$notify_pid" 2>/dev/null || fail "notify receiver exited"
+        /usr/bin/sleep 0.02
+    done
+    [ -S /run/notify.sock ] || fail "notify receiver did not bind"
+    SENTINEL_ALLOW_UID=65534 SENTINEL_CONTROLLER_EXE=/run/controller \
+    SENTINEL_MONITOR_EXE=/run/controller \
+    SENTINEL_DISABLE_BPF=1 SENTINEL_DISABLE_EXEC_WATCH=1 \
+    SENTINEL_DISABLE_AUTH_WATCH=1 SENTINEL_DISABLE_POSTURE=1 \
+    NOTIFY_SOCKET=/run/notify.sock \
+        /run/sentinel-daemon >>/run/daemon.log 2>&1 &
+    daemon_pid=$!
+    for attempt in $(/usr/bin/seq 1 100); do
+        if /run/sentinel-daemon --health >/dev/null 2>&1; then
+            wait "$notify_pid" || fail "daemon sent an invalid readiness notification"
+            /usr/bin/grep -q '^READY=1' /run/notify.message ||
+                fail "daemon health preceded READY=1"
+            for status in \
+                'STATUS=Protected configuration validated' \
+                'STATUS=NFQUEUE is bound and configured' \
+                'STATUS=Controller and posture sockets are ready' \
+                'STATUS=Restart handoff identities captured' \
+                'STATUS=Atomic nftables policy installed' \
+                'STATUS=Attribution fallback is ready; eBPF unavailable'; do
+                /usr/bin/grep -Fqx "$status" /run/notify.message ||
+                    fail "missing startup status phase: $status"
+            done
+            /usr/bin/grep -Eq '^STATUS=Policy generation [1-9][0-9]* validated$' \
+                /run/notify.message ||
+                fail "missing validated policy-generation startup phase"
+            return 0
+        fi
+        /usr/bin/kill -0 "$daemon_pid" 2>/dev/null || {
+            /usr/bin/sed -n '1,160p' /run/daemon.log >&2
+            fail "daemon exited before readiness"
+        }
+        /usr/bin/sleep 0.05
+    done
+    fail "daemon readiness timed out"
+}
+
+expect_allow() {
+    label=$1; shift
+    /usr/bin/timeout 30 "$@" || fail "$label was unexpectedly blocked"
+    echo "  PASS $label"
+}
+expect_deny() {
+    label=$1; shift
+    if /usr/bin/timeout 30 "$@"; then fail "$label was unexpectedly allowed"; fi
+    echo "  PASS $label"
+}
+decide() {
+    action=$1 scope=$2 label=$3; shift 3
+    /run/controller controller /run/sentinel.sock verdict "$action" "$scope" &
+    controller_pid=$!
+    /usr/bin/sleep 0.1
+    if [ "$action" = allow ]; then expect_allow "$label" "$@"
+    else expect_deny "$label" "$@"; fi
+    wait "$controller_pid" || fail "$label controller failed"
+    controller_pid=""
+    /usr/bin/sleep 1.1
+}
+set_path_rule() {
+    action=$1 path=$2 label=$3
+    /run/controller controller /run/sentinel.sock "$action-path" "$path" &
+    controller_pid=$!
+    wait "$controller_pid" || fail "$label controller failed"
+    controller_pid=""
+    echo "  PASS $label"
+    /usr/bin/sleep 1.1
+}
+delete_path_rule() {
+    path=$1 label=$2
+    /run/controller controller /run/sentinel.sock delete-path "$path" &
+    controller_pid=$!
+    wait "$controller_pid" || fail "$label controller failed"
+    controller_pid=""
+    echo "  PASS $label"
+    /usr/bin/sleep 1.1
+}
+
+echo "Sentinel isolated firewall integration"
+echo "  host netns: $SENTINEL_TEST_HOST_NET"
+echo "  test netns: $current_net"
+
+# More flows than the 64-packet admission burst are opened before activation.
+# The authenticated controller starts migration; exact current /proc owners
+# consume the hash-pinned saved allow and every original socket stays connected.
+/usr/sbin/nft add table inet sentinel_pretrack
+/usr/sbin/nft 'add chain inet sentinel_pretrack out { type filter hook output priority -100; policy accept; }'
+/usr/sbin/nft add rule inet sentinel_pretrack out ct state established counter
+load_pids=""
+migration_started_ns=$(/usr/bin/date +%s%N)
+for index in $(/usr/bin/seq 1 128); do
+    /run/client-preactive client tcp 4 192.0.2.2 443 5000 10000 >/dev/null 2>&1 &
+    load_pids="$load_pids $!"
+done
+/usr/bin/sleep 1
+/usr/sbin/nft delete table inet sentinel_pretrack
+# Connect an unruled flow before activation, but keep it dormant until after a
+# crash/replacement. The replacement must recreate revalidation atomically;
+# otherwise this established ct-mark-zero flow would bypass forever.
+/run/client-dormant client tcp 4 192.0.2.2 443 0 12000 8000 >/dev/null 2>&1 &
+dormant_pid=$!
+/usr/bin/sleep 0.1
+start_daemon
+/usr/bin/kill -KILL "$daemon_pid"
+wait "$daemon_pid" 2>/dev/null || true
+daemon_pid=""
+start_daemon
+if wait "$dormant_pid"; then
+    fail "dormant unmarked pre-activation flow bypassed restart revalidation"
+fi
+dormant_pid=""
+echo "  PASS restart revalidates dormant unmarked pre-activation flow"
+[ "$(/usr/bin/stat -Lc '%a' /etc/sentinel/rules.conf)" = 600 ] ||
+    fail "legacy rule store was not migrated to mode 0600"
+/usr/bin/grep -q '^# sentinel rule store v3' /etc/sentinel/rules.conf ||
+    fail "legacy rule store was not atomically migrated to v3"
+echo "  PASS private v3 rule-store migration"
+[ -f /etc/sentinel/policy.conf ] &&
+    [ "$(/usr/bin/stat -Lc '%a' /etc/sentinel/policy.conf)" = 600 ] ||
+    fail "policy generation manifest was not created mode 0600"
+[ -f /var/lib/sentinel/policy-generation ] ||
+    fail "monotonic policy generation floor was not created"
+manifest_generation=$(/usr/bin/sed -n 's/^generation //p' /etc/sentinel/policy.conf)
+floor_generation=$(/usr/bin/sed -n 's/^generation //p' /var/lib/sentinel/policy-generation)
+[ "$manifest_generation" = "$floor_generation" ] &&
+    [ "$manifest_generation" -ge 1 ] ||
+    fail "policy manifest and monotonic floor do not agree"
+[ -f /run/sentinel-policy-generation ] ||
+    fail "active policy generation marker was not published"
+runtime_generation=$(/usr/bin/sed -n 's/^generation //p' /run/sentinel-policy-generation)
+[ "$runtime_generation" = "$manifest_generation" ] ||
+    fail "active and durable policy generations do not agree"
+/usr/bin/cp -- /etc/sentinel/rules.conf /run/rollback-rules.conf
+echo "  PASS durable policy-generation migration"
+/run/controller controller /run/sentinel.sock hello &
+controller_pid=$!
+wait "$controller_pid" || fail "pre-activation migration controller failed"
+controller_pid=""
+for pid in $load_pids; do
+    wait "$pid" || fail "saved-allow pre-activation flow was disrupted"
+done
+load_pids=""
+migration_finished_ns=$(/usr/bin/date +%s%N)
+echo "  PASS bounded revalidation of 128 saved-allow pre-activation flows"
+
+# Loopback DNS is deliberately exempt and must not require a controller.
+expect_allow "loopback DNS over IPv4" /run/client-once client udp 4 127.0.0.1 53 0 3000
+expect_allow "loopback DNS over IPv6" /run/client-once client udp 6 ::1 53 0 3000
+
+# The host output boundary drops unsupported new protocols; only narrowly
+# scoped IPv6 neighbour/membership control messages bypass prompting.
+expect_deny "new ICMP echo is outside the allowed control boundary" \
+    /run/client-once icmp4 192.0.2.2 1500
+
+# Assign the kernel FTP conntrack helper to an isolated passive-mode control
+# flow. Its 227 response creates an expectation for a distinct outbound TCP
+# data flow. That RELATED flow must still cross Sentinel's NFQUEUE prompt and
+# receive an issued mark; RELATED is not an implicit allow.
+/usr/sbin/modprobe nf_conntrack_ftp
+/usr/sbin/nft add table inet sentinel_related
+/usr/sbin/nft 'add ct helper inet sentinel_related ftp_pasv { type "ftp" protocol tcp; l3proto ip; }'
+/usr/sbin/nft 'add chain inet sentinel_related assign { type filter hook output priority -150; policy accept; }'
+/usr/sbin/nft 'add rule inet sentinel_related assign tcp dport 2121 ct helper set "ftp_pasv"'
+/usr/sbin/nft 'add rule inet sentinel_related assign tcp dport { 50000, 50001 } ct state related counter comment "sentinel-related-observed"'
+/usr/sbin/nft 'add chain inet sentinel_related verify { type filter hook output priority 20; policy accept; }'
+/usr/sbin/nft 'add rule inet sentinel_related verify tcp dport 50001 ct mark != 0 counter comment "sentinel-related-marked"'
+/usr/bin/nsenter -t "$peer_net_pid" -n /run/peer ftp-control-server 2121 50000 2 &
+ftp_control_server=$!
+/usr/bin/nsenter -t "$peer_net_pid" -n /run/peer server 50000 &
+ftp_data_server_a=$!
+/usr/bin/nsenter -t "$peer_net_pid" -n /run/peer server 50001 &
+ftp_data_server_b=$!
+/usr/bin/sleep 0.1
+set_path_rule allow /run/ftp-control "FTP control fixture allow"
+/run/ftp-control ftp-control-client 192.0.2.2 2121 5000 ||
+    fail "FTP helper control session did not create first expectation"
+/usr/bin/sleep 0.1
+related_before=$(/usr/sbin/nft list chain inet sentinel_related assign |
+    /usr/bin/awk '/sentinel-related-observed/ { for (i=1;i<=NF;i++) if ($i=="packets") { print $(i+1); exit } }')
+related_before=${related_before:-0}
+expect_deny "helper-created RELATED TCP flow fails closed without a controller" \
+    /run/ftp-data client tcp 4 192.0.2.2 50000 0 3000
+related_after=$(/usr/sbin/nft list chain inet sentinel_related assign |
+    /usr/bin/awk '/sentinel-related-observed/ { for (i=1;i<=NF;i++) if ($i=="packets") { print $(i+1); exit } }')
+[ "${related_after:-0}" -gt "$related_before" ] ||
+    fail "denied FTP data flow was not classified RELATED before Sentinel"
+/run/ftp-control ftp-control-client 192.0.2.2 2121 5000 ||
+    fail "FTP helper control session did not create second expectation"
+/usr/bin/sleep 0.1
+decide allow once "helper-created RELATED TCP flow requires a normal verdict" \
+    /run/ftp-data client tcp 4 192.0.2.2 50001 0 5000
+marked=$(/usr/sbin/nft list chain inet sentinel_related verify |
+    /usr/bin/awk '/sentinel-related-marked/ { for (i=1;i<=NF;i++) if ($i=="packets") { print $(i+1); exit } }')
+[ "${marked:-0}" -gt 0 ] || fail "allowed RELATED TCP flow left Sentinel without a mark"
+wait "$ftp_control_server" || fail "FTP control fixture failed"
+ftp_control_server=""
+/usr/sbin/nft delete table inet sentinel_related
+echo "  PASS helper-created RELATED TCP cannot bypass NFQUEUE or issued marks"
+
+# A merely prefix-shaped conntrack mark is historical/unissued authority and
+# must fail closed before the generic established-flow exemption.
+/usr/sbin/nft add table inet sentinel_pretrack
+/usr/sbin/nft 'add chain inet sentinel_pretrack out { type filter hook output priority -100; policy accept; }'
+/usr/sbin/nft add rule inet sentinel_pretrack out ip daddr 192.0.2.2 ct mark set 0x53abcdef
+expect_deny "unknown Sentinel-shaped mark is not approved" \
+    /run/client-once client tcp 4 192.0.2.2 443 0 2000
+/usr/sbin/nft delete table inet sentinel_pretrack
+
+# Sentinel intentionally installs no policy in another network namespace.
+expect_allow "separate network namespace is visibly unsupported" \
+    /usr/bin/nsenter -t "$peer_net_pid" -n /run/peer client udp 4 192.0.2.1 53 0 2000
+if /usr/sbin/nft list chain inet sentinel forward >/dev/null 2>&1; then
+    fail "unexpected forward hook contradicts the declared boundary"
+fi
+
+decide allow once "allow-once TCP/IPv4" \
+    /run/client-once client tcp 4 192.0.2.2 443 0 5000
+expect_deny "allow-once is not persisted" \
+    /run/client-once client tcp 4 192.0.2.2 443 0 3000
+set_path_rule allow /run/client-once "stable-ID rule creation"
+delete_path_rule /run/client-once "stable-ID rule deletion"
+if /usr/bin/grep -q '/run/client-once' /etc/sentinel/rules.conf; then
+    fail "stable-ID deletion left the target rule behind"
+fi
+
+decide allow forever "scoped allow UDP/IPv4" \
+    /run/client-scoped client udp 4 192.0.2.2 443 0 5000
+expect_allow "scoped prompt allow persists through exact proc identity" \
+    /run/client-scoped client udp 4 192.0.2.2 443 0 3000
+expect_deny "scoped prompt allow does not widen protocol" \
+    /run/client-scoped client tcp 4 192.0.2.2 443 0 3000
+set_path_rule allow /run/client-scoped "authenticated direct allow fixture"
+expect_allow "global saved allow uses exact proc identity" \
+    /run/client-scoped client tcp 4 192.0.2.2 443 0 3000
+
+decide allow global "global allow TCP/IPv6" \
+    /run/client-global client tcp 6 fd00:51::2 443 0 5000
+set_path_rule allow /run/client-global "prepare direct global allow"
+expect_allow "global allow covers every protocol through proc fallback" \
+    /run/client-global client udp 6 fd00:51::2 443 0 3000
+
+decide deny forever "persistent deny TCP/IPv4" \
+    /run/client-deny client tcp 4 192.0.2.2 443 0 5000
+expect_deny "deny persists" \
+    /run/client-deny client udp 4 192.0.2.2 443 0 3000
+
+/run/controller controller /run/sentinel.sock disconnect & controller_pid=$!
+/usr/bin/sleep 0.1
+expect_deny "GUI disconnect releases prompt fail-closed" \
+    /run/client-disconnect client tcp 4 192.0.2.2 443 0 5000
+wait "$controller_pid" || fail "disconnect controller failed"
+controller_pid=""; /usr/bin/sleep 1.1
+
+/run/controller controller /run/sentinel.sock ignore 22 & controller_pid=$!
+/usr/bin/sleep 0.1
+expect_deny "20-second prompt timeout fails closed" \
+    /run/client-timeout client tcp 4 192.0.2.2 443 0 24000
+wait "$controller_pid" || fail "timeout controller failed"
+controller_pid=""; /usr/bin/sleep 1.1
+
+# Burst enough simultaneous held prompts to exercise bounded queueing and GUI
+# backpressure, then disconnect the GUI and prove every flow is released denied.
+/run/controller controller /run/sentinel.sock ignore 5 & controller_pid=$!
+/usr/bin/sleep 0.1
+load_pids=""
+prompt_burst_started_ns=$(/usr/bin/date +%s%N)
+for index in $(/usr/bin/seq 1 128); do
+    /run/client-load client tcp 4 192.0.2.2 443 0 10000 >/dev/null 2>&1 &
+    load_pids="$load_pids $!"
+done
+/usr/bin/sleep 1
+/run/sentinel-daemon --health || fail "daemon unhealthy during prompt burst"
+wait "$controller_pid" || fail "load controller failed"
+controller_pid=""
+for pid in $load_pids; do
+    if wait "$pid"; then fail "prompt burst allowed a flow"; fi
+done
+load_pids=""
+prompt_burst_finished_ns=$(/usr/bin/date +%s%N)
+prompt_burst_elapsed_ns=$((prompt_burst_finished_ns - prompt_burst_started_ns))
+echo "  PASS 128-flow prompt burst and disconnect cleanup"
+/usr/bin/sleep 1.1
+
+if [ "${SENTINEL_RUN_BENCHMARK-0}" -eq 1 ]; then
+    echo "Sentinel isolated firewall benchmark"
+    echo "BENCH scenario=restart_migration_128 elapsed_ns=$((migration_finished_ns - migration_started_ns))"
+    echo "BENCH scenario=prompt_backpressure_128 elapsed_ns=$prompt_burst_elapsed_ns"
+    daemon_ticks_before=$(/usr/bin/awk '{ print $14 + $15 }' "/proc/$daemon_pid/stat")
+    daemon_rss_before=$(/usr/bin/awk '/^VmRSS:/ { print $2 }' "/proc/$daemon_pid/status")
+    set_path_rule allow /run/client-benchmark-saved "benchmark saved-rule fixture"
+    echo "BENCH phase=saved_rule"
+    /run/client-benchmark-saved benchmark tcp 4 192.0.2.2 443 200 5000 ||
+        fail "saved-rule TCP benchmark failed"
+    /run/client-benchmark-saved benchmark udp 4 192.0.2.2 443 500 5000 ||
+        fail "saved-rule UDP benchmark failed"
+    /usr/bin/nsenter -t "$peer_net_pid" -n /run/peer udp-range-server 45000 32 &
+    benchmark_udp_server=$!
+    /usr/bin/sleep 0.1
+    set_path_rule allow /run/client-benchmark-churn "benchmark UDP churn fixture"
+    echo "BENCH phase=udp_destination_churn"
+    /run/client-benchmark-churn benchmark-udp-churn 192.0.2.2 45000 32 320 5000 ||
+        fail "UDP destination-churn benchmark failed"
+    # A 20-sample percentile was too sensitive to scheduler jitter for a
+    # release gate. One hundred remains quick while making p50/p95/p99 useful.
+    prompt_iterations=100
+    /run/controller controller /run/sentinel.sock verdict-many allow once "$prompt_iterations" &
+    controller_pid=$!
+    /usr/bin/sleep 0.1
+    echo "BENCH phase=interactive_prompt"
+    /run/client-benchmark-prompt benchmark tcp 4 192.0.2.2 443 "$prompt_iterations" 5000 ||
+        fail "interactive prompt benchmark failed"
+    wait "$controller_pid" || fail "interactive benchmark controller failed"
+    controller_pid=""
+    daemon_ticks_after=$(/usr/bin/awk '{ print $14 + $15 }' "/proc/$daemon_pid/stat")
+    daemon_rss_after=$(/usr/bin/awk '/^VmRSS:/ { print $2 }' "/proc/$daemon_pid/status")
+    daemon_hwm=$(/usr/bin/awk '/^VmHWM:/ { print $2 }' "/proc/$daemon_pid/status")
+    clock_ticks=$(/usr/bin/getconf CLK_TCK)
+    echo "BENCH resource=daemon cpu_ticks_delta=$((daemon_ticks_after - daemon_ticks_before)) clock_ticks_per_second=$clock_ticks rss_before_kib=${daemon_rss_before:-0} rss_after_kib=${daemon_rss_after:-0} peak_rss_kib=${daemon_hwm:-0}"
+    echo "Sentinel isolated firewall benchmark complete"
+fi
+
+# An executable-wide deny must revoke an active connection approved once.
+/run/controller controller /run/sentinel.sock verdict allow once & controller_pid=$!
+/usr/bin/sleep 0.1
+/run/client-revoke client tcp 4 192.0.2.2 443 8000 3000 &
+revoke_pid=$!
+/usr/bin/sleep 0.5
+wait "$controller_pid" || fail "revocation allow-once controller failed"
+controller_pid=""
+/run/controller controller /run/sentinel.sock deny-path /run/client-revoke &
+controller_pid=$!
+wait "$controller_pid" || fail "revocation controller failed"
+controller_pid=""
+if wait "$revoke_pid"; then fail "active connection survived immediate deny"; fi
+echo "  PASS immediate active-connection revocation"
+/usr/bin/sleep 1.1
+
+# Crash handoff: the no-bypass policy stays installed and blocks while
+# userspace is absent. Modern live policy edits publish their active generation,
+# so remove its derived proof after the crash to explicitly exercise recovery
+# from an interrupted activation. /run is private to this mount namespace.
+# Replacement must rotate and tombstone marks without current activation proof.
+decide allow once "allocate restart mark" \
+    /run/client-restart client tcp 4 192.0.2.2 443 0 5000
+registry_before=$(/usr/bin/cksum /etc/sentinel/marks.conf)
+pre_crash_restart_path_b64=$(printf %s /run/client-restart | /usr/bin/base64 -w0)
+pre_crash_restart_mark=$(/usr/bin/awk -v path="$pre_crash_restart_path_b64" \
+    '$1 == "mark" && $3 == path { print $2; exit }' /etc/sentinel/marks.conf)
+[ -n "$pre_crash_restart_mark" ] || fail "could not identify pre-crash mark"
+/usr/bin/kill -KILL "$daemon_pid"
+wait "$daemon_pid" 2>/dev/null || true
+daemon_pid=""
+/usr/sbin/nft list table inet sentinel >/dev/null || fail "crash removed fail-closed policy"
+expect_deny "daemon crash remains fail-closed" \
+    /run/client-restart client tcp 4 192.0.2.2 443 0 3000
+/usr/bin/rm -f -- /run/sentinel-policy-generation
+start_daemon
+registry_after=$(/usr/bin/cksum /etc/sentinel/marks.conf)
+[ "$registry_before" != "$registry_after" ] ||
+    fail "missing activation proof retained historical marks across restart"
+/usr/bin/grep -Fqx "retired $pre_crash_restart_mark" /etc/sentinel/marks.conf ||
+    fail "pre-crash mark was not tombstoned during generation reconciliation"
+echo "  PASS crash reconciliation rotates uncommitted-generation marks"
+expect_deny "restart does not trust an unruled stale mark" \
+    /run/client-restart client tcp 4 192.0.2.2 443 0 5000
+
+# Simulate the rollback helper's security semantics: restore old rule contents,
+# preserve the append-only mark registry and monotonic floor, and remove only
+# the content manifest. Startup must assign a newer generation and tombstone
+# every previously active numeric mark before installing nftables policy.
+restart_path_b64=$(printf %s /run/client-restart | /usr/bin/base64 -w0)
+historical_mark=$(/usr/bin/awk -v path="$restart_path_b64" \
+    '$1 == "mark" && $3 == path { print $2; exit }' /etc/sentinel/marks.conf)
+[ -n "$historical_mark" ] || fail "could not identify historical rollback mark"
+pre_rollback_floor=$(/usr/bin/sed -n 's/^generation //p' /var/lib/sentinel/policy-generation)
+
+/usr/bin/kill -TERM "$daemon_pid"
+wait "$daemon_pid" || fail "daemon clean shutdown failed"
+daemon_pid=""
+if /usr/sbin/nft list table inet sentinel >/dev/null 2>&1; then
+    fail "clean shutdown leaked nftables resources"
+fi
+echo "  PASS crash/restart handoff and clean resource removal"
+
+/usr/bin/cp -- /run/rollback-rules.conf /etc/sentinel/rules.conf
+/usr/bin/chmod 0600 /etc/sentinel/rules.conf
+/usr/bin/rm -f /etc/sentinel/policy.conf
+start_daemon
+post_rollback_generation=$(/usr/bin/sed -n 's/^generation //p' /etc/sentinel/policy.conf)
+post_rollback_floor=$(/usr/bin/sed -n 's/^generation //p' /var/lib/sentinel/policy-generation)
+post_rollback_runtime=$(/usr/bin/sed -n 's/^generation //p' /run/sentinel-policy-generation)
+[ "$post_rollback_generation" -gt "$pre_rollback_floor" ] &&
+    [ "$post_rollback_generation" = "$post_rollback_floor" ] &&
+    [ "$post_rollback_generation" = "$post_rollback_runtime" ] ||
+    fail "rollback did not activate one new monotonic generation"
+/usr/bin/grep -Fqx "retired $historical_mark" /etc/sentinel/marks.conf ||
+    fail "rollback did not tombstone a historical active mark"
+if /usr/bin/grep -Eq "^mark $historical_mark " /etc/sentinel/marks.conf; then
+    fail "historical rollback mark remained active"
+fi
+/usr/sbin/nft add table inet sentinel_pretrack
+/usr/sbin/nft 'add chain inet sentinel_pretrack out { type filter hook output priority -100; policy accept; }'
+/usr/sbin/nft add rule inet sentinel_pretrack out ip daddr 192.0.2.2 ct mark set "$historical_mark"
+expect_deny "historical generation mark cannot authorize after rollback" \
+    /run/client-once client tcp 4 192.0.2.2 443 0 2000
+/usr/sbin/nft delete table inet sentinel_pretrack
+/usr/bin/kill -TERM "$daemon_pid"
+wait "$daemon_pid" || fail "post-rollback daemon clean shutdown failed"
+daemon_pid=""
+echo "  PASS rollback is monotonic and historical marks stay non-authoritative"
+
+# Audit persistence is inside this mount namespace and must remain private,
+# bounded, structured, and free of command-line fields.
+audit=/var/log/sentinel/audit.jsonl
+[ -f "$audit" ] || fail "persistent audit log was not created"
+[ "$(/usr/bin/stat -Lc '%a' -- "$audit")" = 600 ] ||
+    fail "persistent audit log is not mode 0600"
+[ "$(/usr/bin/stat -Lc '%s' -- "$audit")" -le 8388608 ] ||
+    fail "persistent audit log exceeded its configured bound"
+for event in daemon_start daemon_stop decision prompt prompt_timeout \
+             rule_change controller_authenticated; do
+    /usr/bin/grep -q "\"event\":\"$event\"" "$audit" ||
+        fail "persistent audit log is missing $event"
+done
+/usr/bin/grep -q '"fsverity_status":"' "$audit" ||
+    fail "persistent audit log is missing fs-verity status telemetry"
+/usr/bin/grep -q '"fsverity_filesystem_magic":"' "$audit" ||
+    fail "persistent audit log is missing fs-verity filesystem telemetry"
+/usr/bin/grep -q '"rule_identity_type":"sha256"' "$audit" ||
+    fail "persistent audit log is missing explicit SHA-256 rule identity"
+/usr/bin/grep -q '"rule_identity_digest":"' "$audit" ||
+    fail "persistent audit log is missing rule identity digest"
+/usr/bin/grep -Eq '"policy_generation":"[1-9][0-9]*"' "$audit" ||
+    fail "persistent audit log is missing policy generation binding"
+/usr/bin/grep -Eq '"requested_policy_generation":"[1-9][0-9]*"' "$audit" ||
+    fail "persistent audit log is missing requested generation binding"
+/usr/bin/grep -Eq '"active_nft_policy_generation":"[1-9][0-9]*"' "$audit" ||
+    fail "persistent audit log is missing active nft generation binding"
+/usr/bin/grep -q '"active_kernel_policy_generation":""' "$audit" ||
+    fail "persistent audit log did not report the disabled kernel mirror"
+/usr/bin/grep -q '"kernel_policy_status":"disabled"' "$audit" ||
+    fail "persistent audit log is missing kernel mirror status"
+if /usr/bin/grep -q '"cmdline"\|"cgroup"\|"payload"' "$audit"; then
+    fail "persistent audit log disclosed a prohibited process or packet field"
+fi
+echo "  PASS private bounded persistent audit reconstruction"
+
+# Once migration is committed, loss of the registry must stop startup rather
+# than allocate an ID that could alias a stale conntrack entry.
+/usr/bin/mv /etc/sentinel/marks.conf /etc/sentinel/marks.conf.saved
+if SENTINEL_ALLOW_UID=65534 SENTINEL_CONTROLLER_EXE=/run/controller \
+   SENTINEL_MONITOR_EXE=/run/controller SENTINEL_DISABLE_BPF=1 \
+   /run/sentinel-daemon >>/run/registry-loss.log 2>&1; then
+    fail "daemon started after persistent mark-registry loss"
+fi
+/usr/bin/grep -q 'mark registry is missing after migration' /run/registry-loss.log ||
+    fail "registry-loss failure reason was not explicit"
+[ -f /var/log/sentinel/last-failure.json ] ||
+    fail "registry-loss startup failure did not persist diagnostics"
+[ "$(/usr/bin/stat -Lc '%a' -- /var/log/sentinel/last-failure.json)" = 600 ] ||
+    fail "startup diagnostic is not mode 0600"
+/usr/bin/grep -q '"failure_class":"policy-load-failure"' \
+    /var/log/sentinel/last-failure.json ||
+    fail "startup diagnostic did not classify mark-registry failure"
+if /usr/bin/grep -q 'cmdline\|packet.payload\|"payload"' \
+        /var/log/sentinel/last-failure.json; then
+    fail "startup diagnostic disclosed a prohibited private field"
+fi
+diagnostic_status=0
+/run/sentinel-daemon --diagnostics >/run/diagnostics.out 2>/run/diagnostics.err ||
+    diagnostic_status=$?
+[ "$diagnostic_status" -eq 2 ] ||
+    fail "offline diagnostics did not report inactive health"
+/usr/bin/grep -q '^health=inactive$' /run/diagnostics.out ||
+    fail "diagnostics health state was not explicit"
+/usr/bin/grep -Eq '^requested_policy_generation=[1-9][0-9]*$' \
+    /run/diagnostics.out || fail "diagnostics omitted requested generation"
+/usr/bin/grep -Eq '^active_nft_policy_generation=[1-9][0-9]*$' \
+    /run/diagnostics.out || fail "diagnostics omitted active nft generation"
+/usr/bin/grep -q '^active_kernel_policy_generation=unavailable$' \
+    /run/diagnostics.out || fail "diagnostics invented an active kernel generation"
+/usr/bin/grep -q '^kernel_policy_status=not-published$' /run/diagnostics.out ||
+    fail "diagnostics omitted disabled kernel mirror state"
+/usr/bin/grep -q 'last_failure_json=.*policy-load-failure' /run/diagnostics.out ||
+    fail "diagnostics did not return the last startup failure"
+/usr/bin/mv /etc/sentinel/marks.conf.saved /etc/sentinel/marks.conf
+echo "  PASS registry loss fails closed with private structured diagnostics"
+echo "Sentinel isolated firewall integration passed"

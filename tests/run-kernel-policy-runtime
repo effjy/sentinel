@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+
+fail() { echo "kernel policy runtime: $*" >&2; exit 1; }
+
+if [ "${1-}" != "--inside" ]; then
+    [ "$(/usr/bin/id -u)" -eq 0 ] ||
+        fail "run through sudo after make kernel-policy-runtime-build"
+    case "${SUDO_UID-}" in ''|0|*[!0-9]*) fail "missing unprivileged SUDO_UID" ;; esac
+    [ "$#" -eq 1 ] || fail "usage: sudo -- tests/run-kernel-policy-runtime <binary>"
+    binary=$(/usr/bin/realpath -e -- "$1")
+    [ ! -L "$binary" ] && [ -f "$binary" ] && [ -x "$binary" ] ||
+        fail "unsafe runtime artifact"
+    [ "$(/usr/bin/stat -Lc '%u' -- "$binary")" = "$SUDO_UID" ] ||
+        fail "runtime artifact has wrong owner"
+    mode=$(/usr/bin/stat -Lc '%a' -- "$binary")
+    group_digit=${mode%?}; group_digit=${group_digit#${group_digit%?}}
+    other_digit=${mode#${mode%?}}
+    [ $((group_digit & 2)) -eq 0 ] && [ $((other_digit & 2)) -eq 0 ] ||
+        fail "runtime artifact is group/world writable"
+    exec /usr/bin/unshare --mount --fork --kill-child --propagation private -- \
+        "$0" --inside "$binary"
+fi
+
+shift
+[ "$#" -eq 1 ] || fail "invalid inner invocation"
+binary=$1
+/usr/bin/mount -t bpf -o mode=0700 bpf /sys/fs/bpf
+exec "$binary"

@@ -18,15 +18,16 @@
 #include <sys/utsname.h>
 
 #include <cstdio>
+#include <algorithm>
 #include <string>
 #include <vector>
 
 #include "sentinel.h"
 #include "sentinel_proto.h"
 #include "scan.hpp"
+#include "ui_theme.h"
 
-// A finding as received over the wire.
-struct PF { int sev; std::string cat, title, detail, suggest, fix; };
+#include "posture_snapshot.hpp"
 
 // ---------------------------------------------------------------------------
 // Page state (one instance)
@@ -34,16 +35,23 @@ struct PF { int sev; std::string cat, title, detail, suggest, fix; };
 struct Post {
     GtkWidget *window      = nullptr;   // top-level, for dialogs
     GtkWidget *count_lbl[5]= {nullptr,nullptr,nullptr,nullptr,nullptr};
+    GtkWidget *filter[5] = {};
+    GtkWidget *filter_lbl = nullptr;
+    int selected = -1;
     GtkWidget *scanned_lbl = nullptr;
     GtkWidget *findings_box= nullptr;   // GtkListBox of expanders
     GtkWidget *changes_box = nullptr;   // GtkListBox of change alerts
     GtkWidget *pdf_btn     = nullptr;
     GtkWidget *txt_btn     = nullptr;
 
-    std::vector<PF> cur;                // committed findings (last full snapshot)
-    std::vector<PF> building;           // accumulated between PBEGIN and PEND
-    int counts[5] = {0,0,0,0,0};
-    std::string scanned_at;
+    sentinel_posture::Snapshot current;
+    sentinel_posture::Parser parser;
+    GtkWidget *scan_btn = nullptr;
+    GtkWidget *spinner = nullptr, *clock = nullptr;
+    bool connected = false, current_session = false;
+    bool exporting_pdf = false;
+    guint scan_timeout = 0;
+    std::string feedback;
     bool changes_seen = false;
 };
 
@@ -59,17 +67,24 @@ static std::vector<std::string> split_tabs(const char *s) {
     return out;
 }
 
-// Colour-marked "[SEV]" tag using Envision's per-severity colours.
-static std::string sev_markup(int sev) {
-    const char *name = severity_name((Severity)sev);
-    const char *col  = severity_color((Severity)sev);
-    char *esc = g_markup_escape_text(name, -1);
-    std::string m = std::string("<span foreground='") + col + "' weight='bold'>" + esc + "</span>";
-    g_free(esc);
-    return m;
+static constexpr const char *severity_labels[] = {"OK", "Low", "Medium", "High", "Critical"};
+static constexpr const char *severity_classes[] = {"sev-ok", "sev-low", "sev-medium", "sev-high", "sev-critical"};
+
+static GtkWidget *severity_badge(int sev, bool change = false) {
+    auto *tag = ui::label(change && sev == SEV_OK ? "Cleared" : severity_labels[sev], "badge");
+    gtk_widget_set_valign(tag, GTK_ALIGN_CENTER);
+    gtk_label_set_xalign(GTK_LABEL(tag), .5);
+    gtk_widget_set_size_request(tag, 52, -1);
+    return ui::style(tag, severity_classes[sev]);
 }
 
-// ---------------------------------------------------------------------------
+static GtkWidget *prose(const std::string &value, const char *css) {
+    auto *line = ui::label(value.c_str(), css);
+    gtk_label_set_wrap(GTK_LABEL(line), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(line), PANGO_WRAP_WORD_CHAR);
+    return line;
+}
+
 // Findings list — one expander per finding, most severe first
 // ---------------------------------------------------------------------------
 static void clear_box(GtkWidget *box) {
@@ -88,37 +103,28 @@ static GtkWidget *detail_label(const char *prefix, const std::string &body, bool
     gtk_label_set_xalign(GTK_LABEL(l), 0.0);
     gtk_label_set_wrap(GTK_LABEL(l), TRUE);
     gtk_label_set_selectable(GTK_LABEL(l), TRUE);
-    gtk_widget_set_margin_start(l, 12);
+    gtk_label_set_wrap_mode(GTK_LABEL(l), PANGO_WRAP_WORD_CHAR);
     return l;
 }
 
 static void rebuild_findings(Post *p) {
+    using namespace ui;
     clear_box(p->findings_box);
-    if (p->cur.empty()) {
-        GtkWidget *row = gtk_label_new("Waiting for the first posture scan…");
-        gtk_widget_add_css_class(row, "p-dim");
-        gtk_list_box_append(GTK_LIST_BOX(p->findings_box), row);
-        return;
-    }
+    gtk_label_set_text(GTK_LABEL(p->filter_lbl),
+        p->selected >= 0 ? severity_labels[p->selected] : "All severities");
     for (int sev = SEV_CRITICAL; sev >= SEV_OK; sev--) {
-        for (const PF &f : p->cur) {
+        if (p->selected >= 0 && p->selected != sev) continue;
+        for (const auto &f : p->current.findings) {
             if (f.sev != sev) continue;
-            char *cat = g_markup_escape_text(f.cat.c_str(), -1);
-            char *ttl = g_markup_escape_text(f.title.c_str(), -1);
-            std::string lbl = "[" + sev_markup(sev) + "]  <b>" + ttl +
-                              "</b>  <span foreground='#565f89'>" + cat + "</span>";
-            g_free(cat); g_free(ttl);
-
-            GtkWidget *header = gtk_label_new(nullptr);
-            gtk_label_set_markup(GTK_LABEL(header), lbl.c_str());
-            gtk_label_set_xalign(GTK_LABEL(header), 0.0);
-            gtk_label_set_wrap(GTK_LABEL(header), TRUE);
-
-            GtkWidget *exp = gtk_expander_new(nullptr);
+            auto *header = box(GTK_ORIENTATION_HORIZONTAL, 11);
+            append(header, severity_badge(sev));
+            auto *text = box(GTK_ORIENTATION_VERTICAL, 3);
+            append(text, prose(f.title, "program"));
+            append(text, prose(f.cat, "caption"));
+            append(header, text);
+            auto *exp = style(gtk_expander_new(nullptr), "finding");
             gtk_expander_set_label_widget(GTK_EXPANDER(exp), header);
-
-            GtkWidget *body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-            gtk_widget_set_margin_top(body, 4); gtk_widget_set_margin_bottom(body, 8);
+            auto *body = box(GTK_ORIENTATION_VERTICAL, 8, "finding-body");
             if (!f.detail.empty())
                 gtk_box_append(GTK_BOX(body), detail_label("Observed:", f.detail, false));
             if (!f.suggest.empty())
@@ -127,108 +133,143 @@ static void rebuild_findings(Post *p) {
                 gtk_box_append(GTK_BOX(body), detail_label("Fix:", f.fix, true));
             gtk_expander_set_child(GTK_EXPANDER(exp), body);
 
-            gtk_widget_set_margin_top(exp, 2); gtk_widget_set_margin_bottom(exp, 2);
-            gtk_widget_set_margin_start(exp, 6); gtk_widget_set_margin_end(exp, 6);
             gtk_list_box_append(GTK_LIST_BOX(p->findings_box), exp);
         }
+    }
+    if (!gtk_widget_get_first_child(p->findings_box)) {
+        const char *message = p->current.scanned_at.empty() ? "Waiting for the first posture scan…"
+                                                   : "No findings at this severity.";
+        gtk_list_box_append(GTK_LIST_BOX(p->findings_box), label(message, "placeholder"));
     }
 }
 
 static void update_summary(Post *p) {
-    static const char *names[5] = {"OK","LOW","MEDIUM","HIGH","CRITICAL"};
-    for (int i = 0; i < 5; i++) {
-        char buf[160];
-        snprintf(buf, sizeof(buf),
-                 "<span foreground='%s' weight='bold' size='x-large'>%d</span>\n"
-                 "<span foreground='#6b74a0' size='small'>%s</span>",
-                 severity_color((Severity)i), p->counts[i], names[i]);
-        gtk_label_set_markup(GTK_LABEL(p->count_lbl[i]), buf);
+    for (int i = 0; i < 5; i++)
+        gtk_label_set_text(GTK_LABEL(p->count_lbl[i]),
+            p->current.scanned_at.empty() ? "—" : std::to_string(p->current.counts[i]).c_str());
+    const bool have_scan = !p->current.scanned_at.empty();
+    const bool busy = p->scan_timeout != 0;
+    std::string when = p->feedback;
+    if (!p->connected) when = "Offline";
+    else if (!p->current_session && when.empty()) when = "Waiting for a scan";
+    if (have_scan) {
+        if (!when.empty()) when += "   ·   ";
+        when += "Last scan   " + p->current.scanned_at;
     }
-    std::string when = "Last scan: " + (p->scanned_at.empty() ? std::string("—") : p->scanned_at);
     gtk_label_set_text(GTK_LABEL(p->scanned_lbl), when.c_str());
+    gtk_widget_set_tooltip_text(p->scanned_lbl, when.c_str());
+    gtk_widget_set_visible(p->clock, !busy);
+    gtk_widget_set_visible(p->spinner, busy);
+    gtk_spinner_set_spinning(GTK_SPINNER(p->spinner), busy);
+    gtk_widget_set_sensitive(p->scan_btn, p->connected && !busy);
+    gtk_widget_set_sensitive(p->pdf_btn, have_scan && !p->exporting_pdf);
+    gtk_widget_set_sensitive(p->txt_btn, have_scan);
 }
 
-// ---------------------------------------------------------------------------
+static void finish_wait(Post *p, const char *feedback) {
+    if (p->scan_timeout) g_source_remove(p->scan_timeout);
+    p->scan_timeout = 0;
+    p->feedback = feedback;
+    update_summary(p);
+}
+
+static gboolean scan_timed_out(gpointer data) {
+    auto *p = static_cast<Post *>(data);
+    p->scan_timeout = 0;
+    p->parser.reset();
+    finish_wait(p, "No complete scan received. Retry.");
+    return G_SOURCE_REMOVE;
+}
+
+static void await_scan(Post *p, const char *feedback) {
+    if (!p->scan_timeout)
+        p->scan_timeout = g_timeout_add_seconds(90, scan_timed_out, p);
+    p->feedback = feedback;
+    update_summary(p);
+}
+
+void posture_set_connected(bool connected) {
+    auto *p = &g_po;
+    p->connected = connected;
+    p->current_session = false;
+    p->parser.reset();
+    // A completed report remains available for local export, with its date.
+    finish_wait(p, "");
+}
+
 // Live "Changes" feed (PALERT)
 // ---------------------------------------------------------------------------
 static void changes_add(Post *p, int sev, const std::string &cat, const std::string &title,
-                         const std::string &detail = "") {
+                         const std::string &detail = "", time_t occurred_at = 0) {
     if (!p->changes_seen) {        // drop the placeholder on first real alert
         clear_box(p->changes_box);
         p->changes_seen = true;
     }
     char ts[16];
-    { time_t now = time(nullptr); struct tm tm; localtime_r(&now, &tm);
+    { time_t now = occurred_at > 0 ? occurred_at : time(nullptr);
+      struct tm tm; localtime_r(&now, &tm);
       strftime(ts, sizeof(ts), "%H:%M:%S", &tm); }
 
-    char *cat_e = g_markup_escape_text(cat.c_str(), -1);
-    char *ttl_e = g_markup_escape_text(title.c_str(), -1);
-    std::string m;
-    if (sev == SEV_OK) {           // a previously-bad finding cleared
-        m = std::string("<span foreground='#565f89'>") + ts + "</span>  "
-            "<span foreground='#9ece6a' weight='bold'>✓ cleared</span>  "
-            "<b>" + ttl_e + "</b>  <span foreground='#565f89'>" + cat_e + "</span>";
-    } else {                       // a new or worsened problem, or a live watcher event
-        m = std::string("<span foreground='#565f89'>") + ts + "</span>  "
-            "<span foreground='" + severity_color((Severity)sev) + "' weight='bold'>⚠ " +
-            severity_name((Severity)sev) + "</span>  "
-            "<b>" + ttl_e + "</b>  <span foreground='#565f89'>" + cat_e + "</span>";
-    }
-    g_free(cat_e); g_free(ttl_e);
-    if (!detail.empty()) {
-        char *det_e = g_markup_escape_text(detail.c_str(), -1);
-        m += std::string("\n<span foreground='#565f89' size='small'>") + det_e + "</span>";
-        g_free(det_e);
-    }
-
-    GtkWidget *row = gtk_label_new(nullptr);
-    gtk_label_set_markup(GTK_LABEL(row), m.c_str());
-    gtk_label_set_xalign(GTK_LABEL(row), 0.0);
-    gtk_label_set_wrap(GTK_LABEL(row), TRUE);
-    gtk_widget_set_margin_top(row, 3); gtk_widget_set_margin_bottom(row, 3);
-    gtk_widget_set_margin_start(row, 8); gtk_widget_set_margin_end(row, 8);
+    using namespace ui;
+    auto *row = box(GTK_ORIENTATION_VERTICAL, 5, "change");
+    auto *meta = box(GTK_ORIENTATION_HORIZONTAL, 8);
+    append(meta, severity_badge(sev, true));
+    auto *time_label = style(label(ts, "mono"), "caption");
+    gtk_label_set_xalign(GTK_LABEL(time_label), 1.);
+    gtk_widget_set_hexpand(time_label, TRUE);
+    append(meta, time_label);
+    append(row, meta);
+    append(row, prose(title, "program"));
+    append(row, prose(cat, "caption"));
+    if (!detail.empty()) append(row, prose(detail, "muted"));
     gtk_list_box_insert(GTK_LIST_BOX(p->changes_box), row, 0);   // newest on top
+    constexpr int max_change_rows = 500;
+    int count = 0;
+    for (GtkWidget *child = gtk_widget_get_first_child(p->changes_box);
+         child; child = gtk_widget_get_next_sibling(child))
+        ++count;
+    while (count-- > max_change_rows) {
+        GtkWidget *last = gtk_widget_get_last_child(p->changes_box);
+        if (!last) break;
+        gtk_list_box_remove(GTK_LIST_BOX(p->changes_box), last);
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Wire handler — called by firewall.cpp for every posture line
 // ---------------------------------------------------------------------------
-void posture_on_line(const char *line) {
+void posture_on_line(const std::string &line) {
     Post *p = &g_po;
-    if (!p->findings_box) return;   // page not built yet
+    if (!p->findings_box) return;
 
-    if (strncmp(line, "PBEGIN\t", 7) == 0) {
-        auto f = split_tabs(line + 7);   // scanned_at_b64, c0..c4
-        p->building.clear();
-        if (f.size() >= 6) {
-            p->scanned_at = sentinel_b64::decode(f[0]);
-            for (int i = 0; i < 5; i++) p->counts[i] = atoi(f[1 + i].c_str());
-        }
-    } else if (strncmp(line, "PFINDING\t", 9) == 0) {
-        auto f = split_tabs(line + 9);   // sev, cat, title, detail, suggest, fix (b64)
-        if (f.size() >= 6) {
-            PF x;
-            x.sev     = atoi(f[0].c_str());
-            x.cat     = sentinel_b64::decode(f[1]);
-            x.title   = sentinel_b64::decode(f[2]);
-            x.detail  = sentinel_b64::decode(f[3]);
-            x.suggest = sentinel_b64::decode(f[4]);
-            x.fix     = sentinel_b64::decode(f[5]);
-            p->building.push_back(std::move(x));
-        }
-    } else if (strcmp(line, "PEND") == 0) {
-        p->cur = std::move(p->building);
-        p->building.clear();
-        rebuild_findings(p);
-        update_summary(p);
-        gtk_widget_set_sensitive(p->pdf_btn, TRUE);
-        gtk_widget_set_sensitive(p->txt_btn, TRUE);
-    } else if (strncmp(line, "PALERT\t", 7) == 0) {
-        auto f = split_tabs(line + 7);   // sev, cat_b64, title_b64, [detail_b64]
+    if (line == "PALERTRESET") {
+        clear_box(p->changes_box);
+        p->changes_seen = false;
+        GtkWidget *row = gtk_label_new("No posture changes recorded yet.");
+        gtk_widget_add_css_class(row, "placeholder");
+        gtk_list_box_append(GTK_LIST_BOX(p->changes_box), row);
+    } else if (line.compare(0, 7, "PALERT\t") == 0) {
+        auto f = split_tabs(line.c_str() + 7); // sev, cat, title, detail, [epoch]
         if (f.size() >= 3)
-            changes_add(p, atoi(f[0].c_str()),
+            changes_add(p, std::clamp(atoi(f[0].c_str()),
+                                      static_cast<int>(SEV_OK),
+                                      static_cast<int>(SEV_CRITICAL)),
                         sentinel_b64::decode(f[1]), sentinel_b64::decode(f[2]),
-                        f.size() >= 4 ? sentinel_b64::decode(f[3]) : std::string());
+                        f.size() >= 4 ? sentinel_b64::decode(f[3]) : std::string(),
+                        f.size() >= 5 ? static_cast<time_t>(g_ascii_strtoll(
+                                                f[4].c_str(), nullptr, 10)) : 0);
+    } else {
+        using sentinel_posture::Result;
+        const auto result = p->parser.consume(line, p->current);
+        if (result == Result::Rejected) {
+            finish_wait(p, "Incomplete scan discarded");
+        } else if (result == Result::Complete) {
+            p->current_session = true;
+            rebuild_findings(p);
+            finish_wait(p, "");
+        } else if (line.compare(0, 7, "PBEGIN\t") == 0) {
+            await_scan(p, "Receiving findings…");
+        }
     }
 }
 
@@ -237,9 +278,9 @@ void posture_on_line(const char *line) {
 // ---------------------------------------------------------------------------
 static ScanReport *make_report(Post *p, std::vector<Finding> &storage) {
     storage.clear();
-    storage.reserve(p->cur.size());
+    storage.reserve(p->current.findings.size());
     GPtrArray *items = g_ptr_array_new();     // no free func: points into `storage`
-    for (PF &f : p->cur) {
+    for (auto &f : p->current.findings) {
         Finding fd;
         fd.category    = const_cast<char *>(f.cat.c_str());
         fd.title       = const_cast<char *>(f.title.c_str());
@@ -253,7 +294,7 @@ static ScanReport *make_report(Post *p, std::vector<Finding> &storage) {
 
     ScanReport *r = g_new0(ScanReport, 1);
     r->items = items;
-    for (int i = 0; i < 5; i++) r->counts[i] = p->counts[i];
+    for (int i = 0; i < 5; i++) r->counts[i] = p->current.counts[i];
     r->hostname   = g_strdup(g_get_host_name());
     struct utsname un; r->kernel = g_strdup(uname(&un) == 0 ? un.release : "");
     char *os = nullptr; gsize len = 0;
@@ -264,13 +305,13 @@ static ScanReport *make_report(Post *p, std::vector<Finding> &storage) {
         r->os_pretty = g_strdup(pretty.c_str());
         g_free(os);
     } else r->os_pretty = g_strdup("");
-    r->scanned_at = g_strdup(p->scanned_at.c_str());
+    r->scanned_at = g_strdup(p->current.scanned_at.c_str());
     r->is_root = TRUE;            // the daemon scans as root
     return r;
 }
 
 static void free_report(ScanReport *r) {
-    g_ptr_array_free(r->items, FALSE);   // we owned the array but not the findings
+    g_ptr_array_unref(r->items);   // no element destroy function, storage owns the findings
     g_free(r->hostname); g_free(r->os_pretty); g_free(r->kernel); g_free(r->scanned_at);
     g_free(r);
 }
@@ -293,12 +334,65 @@ static void on_save_pdf_ready(GObject *src, GAsyncResult *res, gpointer data) {
     std::vector<Finding> storage;
     ScanReport *r = make_report(p, storage);
     char *tex = report_to_latex(r);
-    char *werr = nullptr;
-    gboolean ok = report_write_pdf(tex, path, &werr);
-    g_free(tex); free_report(r);
-    if (ok) { char *m = g_strdup_printf("PDF saved to:\n%s", path); show_msg(p, m); g_free(m); }
-    else    { char *m = g_strdup_printf("Could not create PDF.\n%s", werr ? werr : "Unknown error"); show_msg(p, m); g_free(m); }
-    g_free(werr); g_free(path);
+    free_report(r);
+
+    struct PdfJob {
+        Post *post;
+        std::string path;
+        std::string latex;
+    };
+    struct PdfResult {
+        bool ok;
+        std::string path;
+        std::string error;
+    };
+    PdfJob *job = new PdfJob{p, path, tex ? tex : ""};
+    g_free(tex);
+    g_free(path);
+    p->exporting_pdf = true;
+    update_summary(p);
+
+    GTask *task = g_task_new(nullptr, nullptr,
+        [](GObject *, GAsyncResult *result, gpointer user) {
+            Post *post = static_cast<Post *>(user);
+            GError *task_error = nullptr;
+            PdfResult *finished = static_cast<PdfResult *>(
+                g_task_propagate_pointer(G_TASK(result), &task_error));
+            post->exporting_pdf = false;
+            update_summary(post);
+            if (task_error) {
+                show_msg(post, task_error->message);
+                g_error_free(task_error);
+                return;
+            }
+            if (!finished) {
+                show_msg(post, "PDF generation failed.");
+                return;
+            }
+            char *message = finished->ok
+                ? g_strdup_printf("PDF saved to:\n%s", finished->path.c_str())
+                : g_strdup_printf("Could not create PDF.\n%s",
+                                  finished->error.empty() ? "Unknown error"
+                                                          : finished->error.c_str());
+            show_msg(post, message);
+            g_free(message);
+            delete finished;
+        }, p);
+    g_task_set_task_data(task, job,
+                         [](gpointer value) { delete static_cast<PdfJob *>(value); });
+    g_task_run_in_thread(task,
+        [](GTask *running, gpointer, gpointer task_data, GCancellable *) {
+            PdfJob *work = static_cast<PdfJob *>(task_data);
+            char *error = nullptr;
+            const gboolean ok = report_write_pdf(work->latex.c_str(),
+                                                 work->path.c_str(), &error);
+            PdfResult *result = new PdfResult{
+                ok != FALSE, work->path, error ? error : ""
+            };
+            g_free(error);
+            g_task_return_pointer(running, result, nullptr);
+        });
+    g_object_unref(task);
 }
 
 static void on_save_txt_ready(GObject *src, GAsyncResult *res, gpointer data) {
@@ -332,7 +426,7 @@ static GtkFileDialog *save_dialog(const char *title, const char *name) {
 
 static void on_pdf_clicked(GtkButton *, gpointer data) {
     Post *p = (Post *)data;
-    if (p->cur.empty()) return;
+    if (p->current.scanned_at.empty()) return;
     GtkFileDialog *d = save_dialog("Save posture report as PDF", "sentinel-posture.pdf");
     gtk_file_dialog_save(d, p->window ? GTK_WINDOW(p->window) : nullptr, nullptr, on_save_pdf_ready, p);
     g_object_unref(d);
@@ -340,125 +434,109 @@ static void on_pdf_clicked(GtkButton *, gpointer data) {
 
 static void on_txt_clicked(GtkButton *, gpointer data) {
     Post *p = (Post *)data;
-    if (p->cur.empty()) return;
+    if (p->current.scanned_at.empty()) return;
     GtkFileDialog *d = save_dialog("Save posture report as text", "sentinel-posture.txt");
     gtk_file_dialog_save(d, p->window ? GTK_WINDOW(p->window) : nullptr, nullptr, on_save_txt_ready, p);
     g_object_unref(d);
 }
 
-static void on_scan_now(GtkButton *, gpointer) {
-    if (!daemon_send("SCANNOW")) { /* not connected yet; the daemon scans on its own timer anyway */ }
+static void on_scan_now(GtkButton *, gpointer data) {
+    auto *p = static_cast<Post *>(data);
+    if (!p->connected || p->scan_timeout) return;
+    // SCANNOW has no request ID or acknowledgement. Wait for a *complete*
+    // report, including a scan the monitor had already started.
+    if (daemon_send("SCANNOW")) await_scan(p, "Scan requested…");
+    else finish_wait(p, "Scan request failed");
 }
 
 // ---------------------------------------------------------------------------
-// Page-specific CSS
-// ---------------------------------------------------------------------------
-static void apply_posture_css(void) {
-    static const char *CSS =
-        ".p-dim { color: #565f89; }"
-        ".p-title { font-weight: bold; font-size: 16px; color: #7aa2f7; }"
-        ".sevcard { background-color: #16161e; border: 1px solid rgba(122,162,247,0.16);"
-        "  border-radius: 12px; padding: 8px 18px; }"
-        "expander > title { padding: 4px; }"
-        "list, row { background-color: transparent; }";
-    GtkCssProvider *p = gtk_css_provider_new();
-    gtk_css_provider_load_from_string(p, CSS);
-    gtk_style_context_add_provider_for_display(
-        gdk_display_get_default(), GTK_STYLE_PROVIDER(p),
-        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
-    g_object_unref(p);
+// Selection narrows the findings view only. Reports always use the full scan.
+static void on_severity_toggled(GtkToggleButton *button, gpointer data) {
+    auto *p = static_cast<Post *>(data);
+    int index = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "severity"));
+    if (gtk_toggle_button_get_active(button)) {
+        int previous = p->selected;
+        p->selected = index;
+        if (previous >= 0 && previous != index)
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(p->filter[previous]), FALSE);
+    } else {
+        if (p->selected != index) return;
+        p->selected = -1;
+    }
+    rebuild_findings(p);
 }
 
-// ---------------------------------------------------------------------------
-// Page entry point
-// ---------------------------------------------------------------------------
 GtkWidget *posture_build(GtkWindow *parent) {
-    Post *p = &g_po;
+    using namespace ui;
+    auto *p = &g_po;
     p->window = GTK_WIDGET(parent);
-    apply_posture_css();
-
-    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    gtk_widget_set_margin_top(root, 10); gtk_widget_set_margin_bottom(root, 10);
-    gtk_widget_set_margin_start(root, 14); gtk_widget_set_margin_end(root, 14);
-
-    // Header: title + scanned-at + actions
-    GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    GtkWidget *titlebox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    GtkWidget *title = gtk_label_new("SECURITY POSTURE");
-    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
-    gtk_widget_add_css_class(title, "p-title");
-    p->scanned_lbl = gtk_label_new("Last scan: —");
-    gtk_label_set_xalign(GTK_LABEL(p->scanned_lbl), 0.0);
-    gtk_widget_add_css_class(p->scanned_lbl, "p-dim");
-    gtk_box_append(GTK_BOX(titlebox), title);
-    gtk_box_append(GTK_BOX(titlebox), p->scanned_lbl);
-    gtk_widget_set_hexpand(titlebox, TRUE);
-    gtk_box_append(GTK_BOX(header), titlebox);
-
-    GtkWidget *scan_btn = gtk_button_new_with_label("Scan now");
-    g_signal_connect(scan_btn, "clicked", G_CALLBACK(on_scan_now), p);
-    gtk_widget_set_valign(scan_btn, GTK_ALIGN_CENTER);
-    p->pdf_btn = gtk_button_new_with_label("Save PDF");
+    auto *root = box(GTK_ORIENTATION_VERTICAL, 16, "page");
+    auto *tools = box(GTK_ORIENTATION_HORIZONTAL, 9);
+    p->clock = style(icon("clock", 17), "caption");
+    p->spinner = style(gtk_spinner_new(), "accent");
+    append(tools, p->clock);
+    append(tools, p->spinner);
+    p->scanned_lbl = label("", "muted");
+    gtk_label_set_ellipsize(GTK_LABEL(p->scanned_lbl), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_hexpand(p->scanned_lbl, TRUE);
+    append(tools, p->scanned_lbl);
+    p->pdf_btn = button("save", "Save PDF");
     gtk_widget_set_sensitive(p->pdf_btn, FALSE);
     g_signal_connect(p->pdf_btn, "clicked", G_CALLBACK(on_pdf_clicked), p);
-    gtk_widget_set_valign(p->pdf_btn, GTK_ALIGN_CENTER);
-    p->txt_btn = gtk_button_new_with_label("Save text");
+    p->txt_btn = button("save", "Save text");
     gtk_widget_set_sensitive(p->txt_btn, FALSE);
     g_signal_connect(p->txt_btn, "clicked", G_CALLBACK(on_txt_clicked), p);
-    gtk_widget_set_valign(p->txt_btn, GTK_ALIGN_CENTER);
-    gtk_box_append(GTK_BOX(header), scan_btn);
-    gtk_box_append(GTK_BOX(header), p->pdf_btn);
-    gtk_box_append(GTK_BOX(header), p->txt_btn);
-    gtk_box_append(GTK_BOX(root), header);
+    p->scan_btn = button("scan", "Scan now", "primary");
+    g_signal_connect(p->scan_btn, "clicked", G_CALLBACK(on_scan_now), p);
+    append(tools, p->pdf_btn);
+    append(tools, p->txt_btn);
+    append(tools, p->scan_btn);
+    append(root, tools);
 
-    // Severity summary cards
-    GtkWidget *cards = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_box_set_homogeneous(GTK_BOX(cards), TRUE);
-    for (int i = SEV_CRITICAL; i >= SEV_OK; i--) {
-        p->count_lbl[i] = gtk_label_new(nullptr);
-        gtk_widget_add_css_class(p->count_lbl[i], "sevcard");
-        gtk_widget_set_hexpand(p->count_lbl[i], TRUE);
-        gtk_box_append(GTK_BOX(cards), p->count_lbl[i]);
+    auto *counts = box(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_box_set_homogeneous(GTK_BOX(counts), TRUE);
+    for (int i = SEV_CRITICAL; i >= SEV_OK; --i) {
+        auto *filter = style(gtk_toggle_button_new(), "severity-filter");
+        p->filter[i] = filter;
+        auto *row = box(GTK_ORIENTATION_HORIZONTAL, 8);
+        append(row, style(label("●"), severity_classes[i]));
+        auto *name = label(severity_labels[i], "muted");
+        gtk_widget_set_hexpand(name, TRUE);
+        append(row, name);
+        p->count_lbl[i] = style(label("—", "severity-total"), severity_classes[i]);
+        append(row, p->count_lbl[i]);
+        gtk_button_set_child(GTK_BUTTON(filter), row);
+        gtk_widget_set_tooltip_text(filter, "Filter findings by severity. Click again to show all.");
+        g_object_set_data(G_OBJECT(filter), "severity", GINT_TO_POINTER(i));
+        g_signal_connect(filter, "toggled", G_CALLBACK(on_severity_toggled), p);
+        append(counts, filter);
     }
-    gtk_box_append(GTK_BOX(root), cards);
+    append(root, counts);
 
-    // Two-pane body: findings (left, wide) and live changes feed (right).
-    GtkWidget *panes = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    gtk_widget_set_vexpand(panes, TRUE);
-
-    GtkWidget *fwrap = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-    gtk_widget_set_hexpand(fwrap, TRUE);
-    GtkWidget *flab = gtk_label_new("Findings");
-    gtk_label_set_xalign(GTK_LABEL(flab), 0.0);
-    gtk_widget_add_css_class(flab, "p-dim");
-    p->findings_box = gtk_list_box_new();
-    gtk_list_box_set_selection_mode(GTK_LIST_BOX(p->findings_box), GTK_SELECTION_NONE);
-    GtkWidget *fscroll = gtk_scrolled_window_new();
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(fscroll), p->findings_box);
-    gtk_widget_set_vexpand(fscroll, TRUE);
-    gtk_box_append(GTK_BOX(fwrap), flab);
-    gtk_box_append(GTK_BOX(fwrap), fscroll);
-
-    GtkWidget *cwrap = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-    gtk_widget_set_size_request(cwrap, 320, -1);
-    GtkWidget *clab = gtk_label_new("Changes (live)");
-    gtk_label_set_xalign(GTK_LABEL(clab), 0.0);
-    gtk_widget_add_css_class(clab, "p-dim");
-    p->changes_box = gtk_list_box_new();
-    gtk_list_box_set_selection_mode(GTK_LIST_BOX(p->changes_box), GTK_SELECTION_NONE);
-    GtkWidget *placeholder = gtk_label_new("No changes yet — this feed lights up\nwhen your posture changes.");
-    gtk_widget_add_css_class(placeholder, "p-dim");
-    gtk_list_box_append(GTK_LIST_BOX(p->changes_box), placeholder);
-    GtkWidget *cscroll = gtk_scrolled_window_new();
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(cscroll), p->changes_box);
-    gtk_widget_set_vexpand(cscroll, TRUE);
-    gtk_box_append(GTK_BOX(cwrap), clab);
-    gtk_box_append(GTK_BOX(cwrap), cscroll);
-
-    gtk_box_append(GTK_BOX(panes), fwrap);
-    gtk_box_append(GTK_BOX(panes), cwrap);
-    gtk_box_append(GTK_BOX(root), panes);
-
+    auto *panes = box(GTK_ORIENTATION_HORIZONTAL, 16);
+    auto pane = [&](const char *glyph, const char *title, GtkWidget **list) {
+        auto *panel = box(GTK_ORIENTATION_VERTICAL, 0, "panel");
+        auto *header = box(GTK_ORIENTATION_HORIZONTAL, 6, "panel-toolbar");
+        append(header, panel_title(glyph, title));
+        if (list == &p->findings_box) {
+            p->filter_lbl = label("", "caption");
+            append(header, p->filter_lbl);
+            gtk_widget_set_hexpand(panel, TRUE);
+        } else {
+            gtk_widget_set_size_request(panel, 318, -1);
+            gtk_widget_set_hexpand(panel, FALSE);
+        }
+        append(panel, header);
+        *list = gtk_list_box_new();
+        gtk_list_box_set_selection_mode(GTK_LIST_BOX(*list), GTK_SELECTION_NONE);
+        append(panel, scroll(*list));
+        append(panes, panel);
+    };
+    pane("posture", "Findings", &p->findings_box);
+    pane("activity", "Live changes", &p->changes_box);
+    gtk_list_box_append(GTK_LIST_BOX(p->changes_box),
+                        label("No posture changes recorded yet.", "placeholder"));
+    append(root, panes);
     update_summary(p);
     rebuild_findings(p);
     return root;

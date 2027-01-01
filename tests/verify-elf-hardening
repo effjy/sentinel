@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+readelf=/usr/bin/readelf
+[ -x "$readelf" ] || { echo "readelf unavailable" >&2; exit 1; }
+[ "$#" -gt 0 ] || { echo "usage: $0 ELF..." >&2; exit 2; }
+for elf in "$@"; do
+    [ -f "$elf" ] || { echo "$elf: missing" >&2; exit 1; }
+    hdr=$($readelf -hW "$elf")
+    prog=$($readelf -lW "$elf")
+    dyn=$($readelf -dW "$elf")
+    sym=$($readelf -sW "$elf")
+    echo "$hdr" | /usr/bin/grep -q 'Type:.*DYN' || { echo "$elf: PIE missing" >&2; exit 1; }
+    echo "$prog" | /usr/bin/grep -q 'GNU_RELRO' || { echo "$elf: RELRO missing" >&2; exit 1; }
+    echo "$dyn" | /usr/bin/grep -Eq 'BIND_NOW|FLAGS.*NOW' || { echo "$elf: immediate binding missing" >&2; exit 1; }
+    stack=$(echo "$prog" | /usr/bin/awk '/GNU_STACK/{print; exit}')
+    echo "$stack" | /usr/bin/grep -q 'E' && { echo "$elf: executable stack" >&2; exit 1; }
+    echo "$sym" | /usr/bin/grep '__stack_chk_fail' >/dev/null || { echo "$elf: stack protector evidence missing" >&2; exit 1; }
+    echo "$sym" | /usr/bin/grep -E '__.*_chk@|__fortify_fail' >/dev/null || { echo "$elf: FORTIFY evidence missing" >&2; exit 1; }
+    echo "$elf: PIE RELRO NOW NX stack-protector FORTIFY verified"
+done

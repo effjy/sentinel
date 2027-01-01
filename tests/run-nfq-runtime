@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+[ "$(id -u)" -eq 0 ] || { echo "Run through sudo with the test binary path" >&2; exit 1; }
+case "${SUDO_UID-}" in ''|0|*[!0-9]*) exit 1 ;; esac
+[ "$#" -eq 1 ] || exit 1
+binary=$(/usr/bin/realpath -e -- "$1")
+[ ! -L "$1" ] && [ -f "$binary" ] && [ -x "$binary" ] || exit 1
+[ "$(/usr/bin/stat -Lc '%u' -- "$binary")" = "$SUDO_UID" ] || exit 1
+mode=$(/usr/bin/stat -Lc '%a' -- "$binary")
+group_digit=${mode%?}; group_digit=${group_digit#${group_digit%?}}
+other_digit=${mode#${mode%?}}
+[ $((group_digit & 2)) -eq 0 ] && [ $((other_digit & 2)) -eq 0 ] || exit 1
+host_net=$(/usr/bin/readlink /proc/self/ns/net)
+exec /usr/bin/unshare --net -- "$binary" --nfq-runtime "$host_net"

@@ -2,6 +2,7 @@
 #define ENVISION_SCAN_HPP
 
 #include <glib.h>
+#include <string>
 
 /* Severity levels for a finding. Ordered by increasing seriousness so the
  * report can be sorted and colour-coded consistently. */
@@ -40,11 +41,18 @@ struct ScanReport {
 typedef void (*ScanProgressFn)(const char *category, double fraction,
                                gpointer user_data);
 
+struct ScanOptions {
+    gboolean (*cancelled)(gpointer user_data) = nullptr;
+    gpointer cancel_data = nullptr;
+    guint command_timeout_ms = 30000;
+};
+
 const char *severity_name(Severity s);
 const char *severity_color(Severity s);   /* "#rrggbb" for the UI           */
 
 /* Run the full scan synchronously. Safe to call from a worker thread. */
-ScanReport *scan_run(ScanProgressFn progress, gpointer user_data);
+ScanReport *scan_run(ScanProgressFn progress, gpointer user_data,
+                     const ScanOptions *options = nullptr);
 void        scan_report_free(ScanReport *r);
 
 /* Render the report to LaTeX source. Caller owns the returned string. */
@@ -57,5 +65,25 @@ char *report_to_text(const ScanReport *r);
  * Returns TRUE on success; on failure sets *err_out (caller frees). */
 gboolean report_write_pdf(const char *latex_src, const char *out_path,
                           char **err_out);
+
+#ifdef SENTINEL_SCAN_TESTING
+struct ScanCommandTestResult {
+    bool reliable;
+    bool timed_out;
+    bool cancelled;
+    bool output_limited;
+    int spawn_error;
+    int exit_code;
+    std::string output;
+    std::string error_output;
+};
+ScanCommandTestResult scan_test_command(
+    const char *command, guint timeout_ms,
+    gboolean (*cancelled)(gpointer) = nullptr, gpointer cancel_data = nullptr);
+bool scan_test_nonnegative_count(const char *text, int &value);
+bool scan_test_apparmor_enabled(const char *kernel_flag,
+                                bool command_ran, int command_exit);
+size_t scan_test_count_nonempty_lines(const char *text);
+#endif
 
 #endif /* ENVISION_SCAN_HPP */

@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+import datetime
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1] if len(sys.argv) > 1 else '.').resolve()
+out = Path(sys.argv[2] if len(sys.argv) > 2 else 'sentinel.spdx.json').resolve()
+privacy_policy = root / 'scripts' / 'release-private-files'
+if not privacy_policy.is_file():
+    raise SystemExit('missing release privacy policy')
+private_names = set()
+for entry in privacy_policy.read_text(encoding='utf-8').splitlines():
+    entry = entry.strip()
+    if not entry or entry.startswith('#'):
+        continue
+    if '/' in entry or any(not (ch.isalnum() or ch in '._-') for ch in entry):
+        raise SystemExit(f'unsafe release privacy policy entry: {entry}')
+    private_names.add(entry)
+version = 'unknown'
+proto = root / 'src' / 'sentinel_proto.h'
+if proto.exists():
+    for line in proto.read_text(errors='replace').splitlines():
+        if line.startswith('#define SENTINEL_VERSION') and '"' in line:
+            version = line.split('"', 2)[1]
+            break
+
+suffix = os.environ.get('SENTINEL_ARTIFACT_SUFFIX', '')
+if suffix and (suffix[0] in '.-' or
+               any(not (ch.isalnum() or ch in '._-') for ch in suffix)):
+    raise SystemExit('unsafe Sentinel artifact suffix')
+artifact_version = version + (('-' + suffix) if suffix else '')
+
+excluded_top = {'.git', '.build', 'dist'}
+excluded_names = {'sentinel', 'sentinel-daemon', 'sentinel-monitor'}
+files = []
+namespace_material = hashlib.sha256()
+for path in sorted(root.rglob('*')):
+    if not path.is_file():
+        continue
+    rel_path = path.relative_to(root)
+    if rel_path.parts and rel_path.parts[0] in excluded_top:
+        continue
+    if '__pycache__' in rel_path.parts or path.suffix == '.pyc':
+        continue
+    if path.name in private_names:
+        raise SystemExit(f'private project file present in release tree: {rel_path}')
+    if len(rel_path.parts) == 1 and path.name in excluded_names:
+        continue
+    if path.resolve() == out:
+        continue
+    rel = rel_path.as_posix()
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    namespace_material.update(rel.encode())
+    namespace_material.update(b'\0')
+    namespace_material.update(digest.encode())
+    namespace_material.update(b'\n')
+    files.append({
+        'SPDXID': 'SPDXRef-File-' + hashlib.sha256(rel.encode()).hexdigest()[:16],
+        'fileName': './' + rel,
+        'checksums': [{'algorithm': 'SHA256', 'checksumValue': digest}],
+        'licenseConcluded': 'NOASSERTION',
+        'copyrightText': 'NOASSERTION',
+    })
+
+epoch_text = os.environ.get('SOURCE_DATE_EPOCH', '0')
+try:
+    epoch = max(0, int(epoch_text))
+except ValueError:
+    raise SystemExit('SOURCE_DATE_EPOCH must be a non-negative integer')
+created = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+namespace = ('https://spdx.org/spdxdocs/sentinel-' + artifact_version + '-' +
+             namespace_material.hexdigest()[:32])
+doc = {
+    'spdxVersion': 'SPDX-2.3',
+    'dataLicense': 'CC0-1.0',
+    'SPDXID': 'SPDXRef-DOCUMENT',
+    'name': f'Sentinel {artifact_version} source SBOM',
+    'documentNamespace': namespace,
+    'creationInfo': {'creators': ['Tool: sentinel/scripts/make-sbom'], 'created': created},
+    'packages': [{
+        'name': 'Sentinel', 'versionInfo': version,
+        'packageComment': ('Maintenance artifact identity: ' + artifact_version
+                           if suffix else 'Release artifact identity: ' + artifact_version),
+        'SPDXID': 'SPDXRef-Package-Sentinel',
+        'downloadLocation': 'NOASSERTION', 'filesAnalyzed': True,
+        'licenseConcluded': 'NOASSERTION', 'licenseDeclared': 'NOASSERTION',
+        'copyrightText': 'NOASSERTION'
+    }],
+    'files': files,
+    'relationships': [{
+        'spdxElementId': 'SPDXRef-Package-Sentinel',
+        'relationshipType': 'CONTAINS', 'relatedSpdxElement': f['SPDXID']
+    } for f in files],
+}
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_text(json.dumps(doc, indent=2) + '\n')
+print(out)

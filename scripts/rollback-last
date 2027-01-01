@@ -1,0 +1,47 @@
+#!/bin/sh
+set -eu
+fail() { echo "sentinel rollback: $*" >&2; exit 1; }
+[ "$(/usr/bin/id -u)" -eq 0 ] || fail "run through sudo"
+base=/var/lib/sentinel/rollback
+[ -d "$base" ] || fail "no rollback snapshots found"
+snapshot=$(/usr/bin/find "$base" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | /usr/bin/sort -nr | /usr/bin/head -1 | /usr/bin/cut -d' ' -f2-)
+[ -n "$snapshot" ] || fail "no rollback snapshots found"
+[ -f "$snapshot/SHA256SUMS" ] || fail "snapshot has no checksum manifest"
+(cd "$snapshot" && /usr/bin/sha256sum -c SHA256SUMS) || fail "snapshot checksum verification failed"
+/usr/bin/systemctl stop sentinel-daemon.service >/dev/null 2>&1 || true
+managed='
+/usr/local/bin/sentinel
+/usr/local/sbin/sentinel-daemon
+/usr/local/libexec/sentinel-monitor
+/usr/share/applications/sentinel.desktop
+/usr/share/icons/hicolor/scalable/apps/sentinel.svg
+/usr/share/icons/hicolor/256x256/apps/sentinel.png
+/etc/systemd/system/sentinel-daemon.service
+/etc/systemd/system/sentinel-monitor.service
+/usr/share/sentinel/sentinel-preflight.nft
+/etc/sentinel/sentinel.conf
+/etc/sentinel/rules.conf
+/etc/sentinel/.starter-policy-1.8.2
+/etc/sentinel/.policy-uncertain
+'
+for target in $managed; do
+    if [ -e "$snapshot$target" ]; then
+        /usr/bin/mkdir -p "$(/usr/bin/dirname "$target")"
+        /usr/bin/cp -a -- "$snapshot$target" "$target"
+    else
+        /usr/bin/rm -f -- "$target"
+    fi
+done
+# Numeric connection marks are append-only security identities. Preserve the
+# current registry across a software/rule rollback so no old conntrack mark can
+# ever be reassigned. The restored rules and current registry are deliberately
+# rebound as a fresh generation on the next 1.9.6-or-newer start; older daemons safely
+# ignore the absent manifest and the monotonic floor remains outside rollback.
+/usr/bin/rm -f -- /etc/sentinel/policy.conf
+/usr/bin/systemctl daemon-reload
+if [ -x /usr/local/sbin/sentinel-daemon ]; then
+    /usr/bin/timeout 40 /usr/bin/systemctl start sentinel-daemon.service || fail "restored daemon did not start"
+    /usr/bin/timeout 5 /usr/local/sbin/sentinel-daemon --health || fail "restored daemon health check failed"
+    /usr/sbin/nft list table inet sentinel >/dev/null || fail "restored firewall policy is not active"
+fi
+echo "sentinel rollback: restored $snapshot"

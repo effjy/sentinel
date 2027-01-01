@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest an improvement to Sentinel.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe one use case without private network or system details.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: How should Sentinel behave?
+      description: Describe the change a user would see and any alternatives you considered.
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact on existing installations
+      description: Mention any expected changes to prompts, saved rules, privacy or permissions.

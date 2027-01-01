@@ -1,6 +1,6 @@
-// tray.h — minimal StatusNotifierItem (system tray) support for Warden.
+// tray.h — minimal StatusNotifierItem (system tray) support for Sentinel.
 //
-// GTK4 removed GtkStatusIcon, so Warden speaks the freedesktop/KDE
+// GTK4 removed GtkStatusIcon, so Sentinel speaks the freedesktop/KDE
 // StatusNotifierItem D-Bus protocol directly through GDBus (part of GLib —
 // no extra dependency). Supported by KDE, MATE/XFCE/GNOME (with the usual
 // tray applet/extension), and any tray that implements the spec.
@@ -11,9 +11,9 @@
 
 typedef void (*TrayCb)(void *user);
 
-// Register a tray icon. `on_show` fires when the user activates the icon or the
-// "Show Warden" menu entry; `on_quit` fires for "Quit Warden". Returns true only
-// if a StatusNotifierWatcher (a real tray) is present and the item registered —
-// callers should fall back to ordinary window behaviour when it returns false.
+typedef void (*TrayStateCb)(bool active, void *user);
+
+// Watch the desktop panel and register the icon when it becomes available.
+// The state callback reports actual registration, including panel restarts.
 bool tray_init(GApplication *app, const char *icon_name,
-               TrayCb on_show, TrayCb on_quit, void *user);
+               TrayCb on_show, TrayCb on_quit, TrayStateCb on_state, void *user);

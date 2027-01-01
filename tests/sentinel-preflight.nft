@@ -1,0 +1,28 @@
+add table inet sentinel_preflight
+add set inet sentinel_preflight blocked_marks { type mark; }
+add set inet sentinel_preflight issued_marks { type mark; }
+add chain inet sentinel_preflight revalidate
+add chain inet sentinel_preflight out { type filter hook output priority 0; policy drop; }
+add chain inet sentinel_preflight stamp { type filter hook output priority 10; policy accept; }
+add rule inet sentinel_preflight out oifname lo accept
+add rule inet sentinel_preflight out ct mark @blocked_marks drop
+add rule inet sentinel_preflight out ct mark 0x52000002 drop
+add rule inet sentinel_preflight out ct mark @issued_marks accept
+add rule inet sentinel_preflight out ct mark & 0xff000000 == 0x53000000 drop
+add rule inet sentinel_preflight out ct mark 0x52000001 drop
+add rule inet sentinel_preflight out jump revalidate
+add rule inet sentinel_preflight out ct state established accept
+add rule inet sentinel_preflight out ct state related meta l4proto { icmp, ipv6-icmp } accept
+add rule inet sentinel_preflight out meta l4proto { tcp, udp } ct state { new, related } counter queue num 0
+add rule inet sentinel_preflight revalidate meta l4proto { tcp, udp } ct state established ct direction original ct mark 0 limit rate 64/second burst 64 packets counter ct mark set 0x52000001 meta mark set 0x52000001 queue num 0
+add rule inet sentinel_preflight out ip protocol igmp ip ttl 1 accept
+add rule inet sentinel_preflight out ip6 nexthdr icmpv6 ip6 hoplimit 255 icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, mld2-listener-report } accept
+add rule inet sentinel_preflight stamp meta mark @issued_marks counter ct mark set meta mark accept
+add rule inet sentinel_preflight stamp meta mark 0x52000002 counter ct mark set meta mark drop
+add rule inet sentinel_preflight stamp oifname lo accept
+add rule inet sentinel_preflight stamp meta l4proto { tcp, udp } ct state { new, related } drop
+delete table inet sentinel_preflight
+add table inet sentinel_preflight
+add chain inet sentinel_preflight out { type filter hook output priority 0; policy drop; }
+add rule inet sentinel_preflight out oifname lo accept
+delete table inet sentinel_preflight

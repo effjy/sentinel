@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+binary=$(/usr/bin/realpath -e "${1:-}")
+[ -x "$binary" ] || { echo "fs-verity runtime binary is not executable" >&2; exit 2; }
+
+if [ "${SENTINEL_FSVERITY_TEST_NS:-0}" != 1 ]; then
+    exec /usr/bin/unshare --mount --propagation private \
+        /usr/bin/env SENTINEL_FSVERITY_TEST_NS=1 "$0" "$binary"
+fi
+
+work=$(/usr/bin/mktemp -d /tmp/sentinel-fsverity-test.XXXXXX)
+image="$work/ext4.img"
+mountpoint="$work/mnt"
+cleanup() {
+    if /usr/bin/mountpoint -q "$mountpoint"; then /usr/bin/umount "$mountpoint"; fi
+    case "$work" in /tmp/sentinel-fsverity-test.*) /usr/bin/rm -rf -- "$work" ;; esac
+}
+trap cleanup EXIT HUP INT TERM
+
+/usr/bin/mkdir "$mountpoint"
+/usr/bin/truncate -s 64M "$image"
+/usr/sbin/mkfs.ext4 -q -O verity "$image"
+/usr/bin/mount -o loop,nodev,nosuid,noexec "$image" "$mountpoint"
+"$binary" "$mountpoint"

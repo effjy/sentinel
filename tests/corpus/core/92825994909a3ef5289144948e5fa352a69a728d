@@ -1,0 +1,2 @@
+RULESBEGIN	1	62
+RULE	012345678@abcdef0123456789a§cdef	allow	-	tcp	198.5.8	443	pbiSE~D

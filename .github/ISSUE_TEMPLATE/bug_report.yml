@@ -1,0 +1,51 @@
+name: Bug report
+description: Report a reproducible problem with Sentinel.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a suspected security issue, use the [security policy](https://github.com/effjy/sentinel/security/policy).
+        This form is public. Omit personal rules, raw logs, command lines and network addresses.
+  - type: input
+    id: version
+    attributes:
+      label: Sentinel version or commit
+      description: Run sentinel --version for an installed copy.
+      placeholder: "2.0.1"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Distribution, kernel and desktop
+      placeholder: Ubuntu 24.04 LTS, kernel 6.8, GNOME on Wayland
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Installation or upgrade
+        - Firewall prompts, rules or activity
+        - Security posture or reports
+        - Resource monitoring
+        - Tray or startup
+        - Build or packaging
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to reproduce
+      description: Use sample data when possible. Say whether you used the preview or the installed app.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and observed behavior
+      description: Include only the shortest relevant, redacted error message.
+    validations:
+      required: true

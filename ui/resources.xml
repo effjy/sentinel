@@ -1,0 +1,28 @@
+<gresources>
+  <gresource prefix="/org/jflc/sentinel">
+    <file>icons/sentinel.svg</file>
+    <file>ui/style.css</file>
+    <file alias="icons/scalable/actions/snt-overview-symbolic.svg">ui/icons/overview-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-shield-symbolic.svg">ui/icons/shield-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-posture-symbolic.svg">ui/icons/posture-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-cpu-symbolic.svg">ui/icons/cpu-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-memory-symbolic.svg">ui/icons/memory-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-disk-symbolic.svg">ui/icons/disk-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-network-symbolic.svg">ui/icons/network-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-info-symbolic.svg">ui/icons/info-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-activity-symbolic.svg">ui/icons/activity-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-clock-symbolic.svg">ui/icons/clock-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-thermometer-symbolic.svg">ui/icons/thermometer-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-arrow-symbolic.svg">ui/icons/arrow-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-up-symbolic.svg">ui/icons/up-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-down-symbolic.svg">ui/icons/down-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-copy-symbolic.svg">ui/icons/copy-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-refresh-symbolic.svg">ui/icons/refresh-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-scan-symbolic.svg">ui/icons/scan-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-save-symbolic.svg">ui/icons/save-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-check-symbolic.svg">ui/icons/check-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-block-symbolic.svg">ui/icons/block-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-device-symbolic.svg">ui/icons/device-symbolic.svg</file>
+    <file alias="icons/scalable/actions/snt-list-symbolic.svg">ui/icons/list-symbolic.svg</file>
+  </gresource>
+</gresources>

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Sentinel
+Comment=Start Sentinel in the system tray at sign-in
+Exec=/usr/local/bin/sentinel --start-in-tray
+TryExec=/usr/local/bin/sentinel
+Icon=sentinel
+Terminal=false
+StartupNotify=false
+X-MATE-Autostart-enabled=true
+X-GNOME-Autostart-enabled=true

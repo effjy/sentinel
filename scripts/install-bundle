@@ -1,0 +1,94 @@
+#!/bin/sh
+# Trusted root-side front end for a Sentinel install bundle.  The caller must
+# supply a digest obtained through an independent review/handoff channel.
+set -eu
+
+fail() { echo "sentinel bundle install: $*" >&2; exit 1; }
+[ "$(/usr/bin/id -u)" -eq 0 ] || fail "run through sudo"
+[ "$#" -eq 2 ] || fail "usage: sentinel-install-bundle <bundle.tar.gz> <expected-sha256>"
+
+bundle=$(/usr/bin/realpath -e -- "$1") || fail "bundle does not exist"
+expected=$2
+case "$expected" in
+    *[!0-9A-Fa-f]*|'') fail "expected SHA-256 must be exactly 64 hexadecimal characters" ;;
+esac
+[ "${#expected}" -eq 64 ] || fail "expected SHA-256 must be exactly 64 hexadecimal characters"
+expected=$(/usr/bin/printf '%s' "$expected" | /usr/bin/tr 'A-F' 'a-f')
+[ -f "$bundle" ] && [ ! -L "$bundle" ] || fail "bundle must resolve to a regular file"
+[ "$(/usr/bin/stat -Lc '%s' -- "$bundle")" -le 134217728 ] || fail "bundle exceeds 128 MiB safety limit"
+
+/usr/bin/install -d -m 0700 /var/lib/sentinel/install-staging
+intake=$(/usr/bin/mktemp -d /var/lib/sentinel/install-staging/bundle.XXXXXX)
+case "$intake" in
+    /var/lib/sentinel/install-staging/bundle.*) ;;
+    *) fail "unsafe private intake path" ;;
+esac
+cleanup() {
+    status=$?
+    /usr/bin/rm -rf -- "$intake"
+    exit "$status"
+}
+trap cleanup EXIT HUP INT TERM
+
+# Copy first, then authenticate the root-private copy.  Replacement or partial
+# reads of the caller-owned pathname therefore fail before extraction.
+/usr/bin/timeout 60 /usr/bin/install -m 0600 -- "$bundle" "$intake/bundle.tar.gz" ||
+    fail "bundle copy failed or timed out"
+[ "$(/usr/bin/stat -Lc '%s' -- "$intake/bundle.tar.gz")" -le 134217728 ] ||
+    fail "private bundle copy exceeds 128 MiB safety limit"
+/usr/bin/printf '%s  %s\n' "$expected" "$intake/bundle.tar.gz" |
+    /usr/bin/sha256sum -c - >/dev/null || fail "bundle SHA-256 does not match the independently reviewed digest"
+
+# Accept only the deliberately simple layout emitted by prepare-install-bundle.
+# This keeps even an operator-supplied, self-hashed archive from writing outside
+# its private intake directory or introducing links before manifest validation.
+/usr/bin/tar -tzf "$intake/bundle.tar.gz" > "$intake/names" || fail "bundle archive listing failed"
+/usr/bin/awk '
+    $0 != "sentinel-install" && index($0, "sentinel-install/") != 1 { bad=1 }
+    /(^|\/)\.\.($|\/)/ { bad=1 }
+    END { exit bad }
+' "$intake/names" || fail "bundle contains an unsafe pathname"
+/usr/bin/tar -tvzf "$intake/bundle.tar.gz" > "$intake/listing" || fail "bundle metadata listing failed"
+/usr/bin/awk '
+    substr($1, 1, 1) != "-" && substr($1, 1, 1) != "d" { bad=1 }
+    END { exit bad }
+' "$intake/listing" || fail "bundle contains a link or unsupported object"
+
+/usr/bin/tar --no-same-owner --no-same-permissions -xzf "$intake/bundle.tar.gz" -C "$intake"
+stage="$intake/sentinel-install"
+[ -d "$stage" ] || fail "bundle is missing sentinel-install payload"
+
+# The installed activator first authenticates and preflights the complete
+# root-private payload. After that trust transition, the equally authenticated
+# staged activator performs its own preflight and activation. Using the staged
+# revision for activation lets a new release declare new managed files instead
+# of silently omitting them because the older activator did not know their names.
+installed_activator=/usr/local/libexec/sentinel-install-staged
+[ -x "$installed_activator" ] && [ ! -L "$installed_activator" ] ||
+    fail "trusted installed activator is unavailable"
+[ "$(/usr/bin/realpath -e -- "$installed_activator")" = "$installed_activator" ] ||
+    fail "installed activator path contains a link"
+[ "$(/usr/bin/stat -Lc '%u' -- "$installed_activator")" = 0 ] ||
+    fail "installed activator is not root-owned"
+mode=$(/usr/bin/stat -Lc '%a' -- "$installed_activator")
+group_digit=${mode%?}; group_digit=${group_digit#${group_digit%?}}
+other_digit=${mode#${mode%?}}
+[ $((group_digit & 2)) -eq 0 ] && [ $((other_digit & 2)) -eq 0 ] ||
+    fail "installed activator is group/world writable"
+
+"$installed_activator" --preflight-only "$stage"
+
+staged_activator="$stage/usr/local/libexec/sentinel-install-staged"
+[ -x "$staged_activator" ] && [ ! -L "$staged_activator" ] ||
+    fail "authenticated payload activator is unavailable"
+[ "$(/usr/bin/stat -Lc '%u' -- "$staged_activator")" = 0 ] ||
+    fail "authenticated payload activator is not root-owned"
+mode=$(/usr/bin/stat -Lc '%a' -- "$staged_activator")
+group_digit=${mode%?}; group_digit=${group_digit#${group_digit%?}}
+other_digit=${mode#${mode%?}}
+[ $((group_digit & 2)) -eq 0 ] && [ $((other_digit & 2)) -eq 0 ] ||
+    fail "authenticated payload activator is group/world writable"
+
+"$staged_activator" --preflight-only "$stage"
+"$staged_activator" "$stage"
+echo "sentinel bundle install: verified bundle installed successfully"

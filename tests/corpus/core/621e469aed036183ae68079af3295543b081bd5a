@@ -1,0 +1,5 @@
+RULESBEGIN	1	62
+RULE	0123456789abcdef0246913578abcdef	allow	-	tcp	198.51.100.8	443	L2LJ
+ESBEGIN	1	62
+RULE	0123456789abcdef0123456789abcdef	allow	-	ÿÿÿÿÿÿÿÿtcp	ž­ª³º¬½Ã“.G8.8	443	
+RU	aloli

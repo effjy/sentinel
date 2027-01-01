@@ -1,0 +1,126 @@
+#!/usr/bin/python3 -I
+"""Export a privacy-minimized, deterministic provenance replay corpus."""
+
+import json
+import os
+import stat
+import sys
+
+WORKLOADS = {
+    "browser", "language-runtime", "electron", "game", "package-upgrade",
+    "native", "service", "plugin-jit", "other",
+}
+KINDS = {"exec", "exit", "mmap-exec", "mprotect-exec", "munmap",
+         "ptrace", "process-vm-write"}
+CLASSES = {"stable-verified", "changed-code", "writable-executable",
+           "memfd-executable", "deleted-executable", "approved-plugin",
+           "jit-activity", "unsupported", "unresolved", "uncertain",
+           "unobserved"}
+CONFIDENCE = {"observed", "uncertain", "unsupported", "unobserved"}
+MAPPINGS = {"none", "file", "anonymous", "memfd", "deleted", "kernel",
+            "unresolved"}
+MAX_LINE = 65536
+
+
+def fail(message):
+    print("sentinel replay export: " + message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def boolean(value):
+    return value is True or value == "true"
+
+
+def bounded_integer(value, maximum):
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return min(max(parsed, 0), maximum)
+
+
+def latency_band(value):
+    delay = bounded_integer(value, 1 << 62)
+    if delay == 0:
+        return "0"
+    upper = 1
+    while upper < delay and upper < (1 << 31):
+        upper <<= 1
+    return str(upper) if upper < (1 << 31) else "overflow"
+
+
+def open_input(path):
+    if path == "-":
+        return sys.stdin
+    flags = os.O_RDONLY | os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            os.close(descriptor)
+            fail("input must be a regular file")
+        return os.fdopen(descriptor, "r", encoding="utf-8", errors="strict")
+    except OSError as error:
+        fail("cannot open input: " + str(error))
+
+
+def main():
+    if len(sys.argv) != 4 or sys.argv[1] != "--workload":
+        fail("usage: sentinel-export-provenance-replay --workload LABEL AUDIT.jsonl|-")
+    workload, path = sys.argv[2], sys.argv[3]
+    if workload not in WORKLOADS:
+        fail("unsupported workload label")
+
+    print(json.dumps({"schema": 1, "record": "metadata", "workload": workload},
+                     sort_keys=True, separators=(",", ":")))
+    source = open_input(path)
+    sequence = 0
+    with source:
+        while True:
+            line = source.readline(MAX_LINE + 1)
+            if not line:
+                break
+            if len(line) > MAX_LINE:
+                fail("input record exceeds 65536 bytes")
+            try:
+                record = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(record, dict) or record.get("event") != "provenance_epoch":
+                continue
+            kind = record.get("kind", "")
+            classification = record.get("classification", "uncertain")
+            confidence = record.get("confidence", "uncertain")
+            mapping = record.get("mapping_kind", "unresolved")
+            if kind not in KINDS:
+                continue
+            if classification not in CLASSES:
+                classification = "uncertain"
+            if confidence not in CONFIDENCE:
+                confidence = "uncertain"
+            if mapping not in MAPPINGS:
+                mapping = "unresolved"
+            sequence += 1
+            output = {
+                "classification": classification,
+                "confidence": confidence,
+                "kind": kind,
+                "latency_upper_us": latency_band(record.get("latency_us", 0)),
+                "mapping_administrator_approved": boolean(
+                    record.get("mapping_administrator_approved")),
+                "mapping_executable": boolean(record.get("mapping_executable")),
+                "mapping_kind": mapping,
+                "mapping_verified": boolean(record.get("mapping_verified")),
+                "mapping_writable": boolean(record.get("mapping_writable")),
+                "record": "event",
+                "schema": 1,
+                "sequence": sequence,
+                "syscall_flags": bounded_integer(record.get("syscall_flags", 0), 65535),
+            }
+            print(json.dumps(output, sort_keys=True, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()

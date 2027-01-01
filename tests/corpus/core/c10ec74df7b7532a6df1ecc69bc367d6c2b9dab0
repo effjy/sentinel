@@ -1,0 +1,3 @@
+RULESBEGIN	1	62
+RULE	0123456789abcdef0123456789abcdef	allow	-	tcp	1988	4;Ï	
+RUD

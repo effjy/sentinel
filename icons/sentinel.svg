@@ -1,23 +1,10 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg width="256" height="256" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
+<svg width="256" height="256" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#2a2f45"/>
-      <stop offset="1" stop-color="#16161e"/>
-    </linearGradient>
-    <linearGradient id="shield" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#7aa2f7"/>
-      <stop offset="1" stop-color="#5a7fe0"/>
+    <linearGradient id="shield" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#aca3ff"/><stop offset=".52" stop-color="#8174ff"/><stop offset="1" stop-color="#5042da"/>
     </linearGradient>
   </defs>
-  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
-  <!-- shield -->
-  <path d="M128 36 L196 64 V128 C196 172 166 204 128 220 C90 204 60 172 60 128 V64 Z"
-        fill="url(#shield)" opacity="0.16"
-        stroke="#7aa2f7" stroke-width="6" stroke-linejoin="round"/>
-  <!-- live pulse trace across the shield -->
-  <path d="M74 140 H104 L116 108 L134 168 L148 132 L158 140 H182"
-        fill="none" stroke="#9ece6a" stroke-width="9"
-        stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="182" cy="140" r="8" fill="#9ece6a"/>
+  <path d="M32 2 57 11v18c0 13-10 25-25 33C17 54 7 42 7 29V11Z" fill="url(#shield)"/>
+  <path d="M32 2 57 11v18c0 13-10 25-25 33V2Z" fill="#392bb8" opacity=".23"/>
+  <path d="M46 16H27a9 9 0 0 0-9 9c0 5 3 8 8 9l10 2q3 .6 3 3t-3 3H19l7 6h10a9 9 0 0 0 9-9c0-5-3-8-8-9l-10-2q-3-.6-3-3t3-3h14Z" fill="#fff"/>
 </svg>

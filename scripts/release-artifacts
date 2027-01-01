@@ -1,0 +1,66 @@
+#!/bin/sh
+set -eu
+root=$(/usr/bin/realpath -e "${1:-.}")
+privacy_policy="$root/scripts/release-private-files"
+[ -f "$privacy_policy" ] || { echo "missing release privacy policy" >&2; exit 1; }
+privacy_excludes=$(/usr/bin/mktemp /tmp/sentinel-release-private.XXXXXX)
+cleanup() {
+    case "$privacy_excludes" in
+        /tmp/sentinel-release-private.*) /usr/bin/rm -f -- "$privacy_excludes" ;;
+    esac
+}
+trap cleanup EXIT HUP INT TERM
+while IFS= read -r private_name; do
+    case "$private_name" in
+        ''|'#'*) continue ;;
+        */*|*[!A-Za-z0-9._-]*)
+            echo "unsafe release privacy policy entry: $private_name" >&2
+            exit 1
+            ;;
+    esac
+    private_path=$(/usr/bin/find "$root" \
+        \( -path "$root/.git" -o -path "$root/.build" -o -path "$root/dist" \) \
+        -prune -o -name "$private_name" -print -quit)
+    if [ -n "$private_path" ]; then
+        echo "private project file present in release tree: $private_path" >&2
+        exit 1
+    fi
+    /usr/bin/printf '%s\n*/%s\n' "$private_name" "$private_name" >> "$privacy_excludes"
+done < "$privacy_policy"
+version=$(/usr/bin/sed -n 's/^#define SENTINEL_VERSION[[:space:]]*"\([^"]*\)"/\1/p' "$root/src/sentinel_proto.h")
+[ -n "$version" ] || { echo "cannot determine Sentinel version" >&2; exit 1; }
+case "$version" in *[!0-9.]*|'') echo "unsafe Sentinel version: $version" >&2; exit 1;; esac
+suffix=${SENTINEL_ARTIFACT_SUFFIX-}
+case "$suffix" in
+    '' ) artifact_version=$version ;;
+    -*|.*|*[!A-Za-z0-9._-]*) echo "unsafe Sentinel artifact suffix: $suffix" >&2; exit 1 ;;
+    * ) artifact_version="$version-$suffix" ;;
+esac
+out=${2:-"$root/dist/$artifact_version"}
+/usr/bin/mkdir -p "$out"
+archive="$out/sentinel-$artifact_version.tar.gz"
+epoch=${SOURCE_DATE_EPOCH:-0}
+case "$epoch" in ''|*[!0-9]*) echo "SOURCE_DATE_EPOCH must be a non-negative integer" >&2; exit 1;; esac
+(
+    cd "$root"
+    /usr/bin/tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
+        --transform="s|^\.$|sentinel-$artifact_version|;s|^\./|sentinel-$artifact_version/|" \
+        --exclude=.git --exclude=.build --exclude=dist \
+        --exclude-from="$privacy_excludes" \
+        --exclude='*/__pycache__' --exclude='*.pyc' \
+        --exclude=sentinel --exclude=sentinel-daemon --exclude=sentinel-monitor \
+        -cf - . | /usr/bin/gzip -n > "$archive"
+)
+SOURCE_DATE_EPOCH=$epoch SENTINEL_ARTIFACT_SUFFIX=$suffix \
+    "$root/scripts/make-sbom" "$root" "$out/sentinel-$artifact_version.spdx.json"
+(
+    cd "$out"
+    /usr/bin/sha256sum "sentinel-$artifact_version.tar.gz" \
+        "sentinel-$artifact_version.spdx.json" > SHA256SUMS
+)
+if [ -n "${SENTINEL_SIGN_KEY-}" ] && [ -x /usr/bin/gpg ]; then
+    /usr/bin/gpg --batch --yes --local-user "$SENTINEL_SIGN_KEY" --armor --detach-sign "$out/SHA256SUMS"
+else
+    echo "Release artifacts are unsigned. Sign the Git tag and SHA256SUMS before publishing." >&2
+fi
+echo "Prepared Sentinel $artifact_version release artifacts in $out"

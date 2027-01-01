@@ -1,0 +1,44 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sentinel-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ubuntu:
+    name: Ubuntu 24.04 desktop build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build and virtual display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config binutils libgtk-4-dev libglib2.0-dev-bin \
+            libssl-dev libnetfilter-queue-dev libnfnetlink-dev libmnl-dev \
+            python3 xvfb xauth fonts-dejavu-core
+      - name: Build all three programs and the offline preview
+        run: |
+          pkg-config --atleast-version=4.12 gtk4
+          make -j2 all .build/sentinel-preview
+          ./sentinel --version
+      - name: Check ELF hardening and service definitions
+        run: make verify-hardening verify-units
+      - name: Run unit tests and replay checks
+        run: make -j2 test-unit test-provenance-replay
+      - name: Run desktop tests on a virtual display
+        run: make -j2 test-ui
+      - name: Check source and install packaging without activation
+        run: make test-release-artifacts test-install-bundle

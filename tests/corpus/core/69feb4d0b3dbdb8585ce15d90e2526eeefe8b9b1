@@ -1,0 +1,5 @@
+RULESBEGIN	1	62
+RULE	0123456501abcdef0246913578abcdef	allow	-	tcp	198.51.100.8	443	L2Jn
+	6
+RULE	0123456789abcdef0246913578abcdef	allow	-	tcp	.100	443	L2Jnbi90cnVl
+lfa	lcoi

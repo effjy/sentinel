@@ -1,30 +1,74 @@
 [Unit]
-Description=Sentinel daemon — outbound firewall + continuous security-posture scanning
+Description=Sentinel firewall broker
 Documentation=https://github.com/effjy/sentinel
 After=network-pre.target nftables.service
 Wants=network-pre.target
+Wants=sentinel-monitor.service
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=30
 ExecStart=/usr/local/sbin/sentinel-daemon
-# Re-scan posture this often (seconds). The scan runs on a worker thread so it
-# never stalls firewall decisions; lower it for snappier change alerts, raise it
-# to reduce the periodic filesystem sweep's cost.
-Environment=SENTINEL_SCAN_INTERVAL=60
-# On a SINGLE-user desktop the control socket is world-connectable and the first
-# non-root process to connect becomes its owner (gated by SO_PEERCRED). On a
-# MULTI-USER machine, pin the allowed UID here: the daemon then also restricts
-# the socket to that user at the filesystem level (mode 0660), so another local
-# user can't race in and take control of the firewall. Example (uid 1000):
-#Environment=SENTINEL_ALLOW_UID=1000
-# The daemon removes its own nftables table on exit; restart keeps egress
-# control in place if it ever crashes. The nft rule is installed with `bypass`,
-# so while the daemon is down new connections are accepted (fail-open).
-Restart=on-failure
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# The controller is verified by canonical executable path in addition to UID.
+# Override this in sentinel.conf only if the GUI is installed elsewhere.
+Environment=SENTINEL_CONTROLLER_EXE=/usr/local/bin/sentinel
+Environment=SENTINEL_MONITOR_EXE=/usr/local/libexec/sentinel-monitor
+# Only this UID may connect to the root daemon's mode-0600 control socket.
+# The unprivileged staging build writes this file using explicit SENTINEL_UID.
+EnvironmentFile=/etc/sentinel/sentinel.conf
+# Explicit systemctl stops are never restarted. Any other exit is relaunched;
+# unexpected enforcement-loop failures preserve the no-bypass queue policy and
+# exit nonzero, keeping new TCP/UDP flows fail-closed during recovery.
+Restart=always
 RestartSec=2
-# Needs CAP_NET_ADMIN for NFQUEUE + nftables; runs as root for /proc attribution
-# and for the privileged posture checks (shadow, sudoers, full SUID sweep).
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+# A restart is a policy handoff, not a firewall stop. SIGUSR1 tells the old
+# daemon to leave its no-bypass nftables queue installed until the replacement
+# has opened NFQUEUE and atomically replaces the table. A real stop still uses
+# SIGTERM and removes Sentinel's policy.
+RestartKillSignal=SIGUSR1
+# CAP_BPF and CAP_PERFMON enable connect-time process attribution on kernels
+# that split privileged BPF operations across both capabilities. If loading is
+# unavailable, the daemon retains its full-tuple /proc fallback.
+AmbientCapabilities=CAP_CHOWN CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_PTRACE CAP_BPF CAP_PERFMON
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_PTRACE CAP_BPF CAP_PERFMON
+NoNewPrivileges=true
+UMask=0077
+LogsDirectory=sentinel
+LogsDirectoryMode=0700
+# The 1.9.6+ monotonic generation floor lives here. StateDirectory both creates
+# the root-private directory before ExecStart and makes it writable through the
+# ProtectSystem=strict mount namespace.
+StateDirectory=sentinel
+StateDirectoryMode=0700
+ProtectSystem=strict
+ReadWritePaths=/etc/sentinel /run /sys/fs/bpf
+ProtectHome=read-only
+ProtectControlGroups=true
+PrivateTmp=true
+PrivateDevices=true
+DevicePolicy=closed
+ProtectProc=default
+ProcSubset=all
+ProtectHostname=true
+ProtectClock=true
+# ProtectKernelTunables=true recursively makes bpffs read-only after path
+# allow-listing on systemd 255. Protect the same kernel-control trees
+# explicitly while retaining the writable bpffs pin store required by the
+# immutable policy mirror.
+ProtectKernelTunables=false
+ReadOnlyPaths=/proc/sys -/proc/sysrq-trigger -/proc/latency_stats -/proc/acpi -/proc/timer_stats /proc/fs /proc/irq /sys
+ProtectKernelModules=true
+ProtectKernelLogs=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=~@clock @cpu-emulation @debug @keyring @module @mount @obsolete @raw-io @reboot @swap
 
 [Install]
 WantedBy=multi-user.target

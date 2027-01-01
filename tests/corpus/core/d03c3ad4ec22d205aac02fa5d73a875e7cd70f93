@@ -1,0 +1,2 @@
+RULESBEGIN	1	62
+RULE	0123456789abcdef0123456789abcdef	allow	-	tcp	198.51.10.8	443	L2Jnbi90cnabcdeD

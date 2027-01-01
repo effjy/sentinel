@@ -1,0 +1,45 @@
+# Make and release output
+/.build/
+/dist/
+/sentinel
+/sentinel-daemon
+/sentinel-monitor
+*.o
+*.d
+*.pyc
+__pycache__/
+compile_commands.json
+.cache/
+/benchmark-*.txt
+/sentinel-*.tar.gz*
+/sentinel-*.spdx.json
+/SHA256SUMS*
+/core
+/core.[0-9]*
+
+# Local policy, diagnostics and release notes that must stay private
+rules.conf
+sentinel.conf
+marks.conf
+policy.conf
+.policy-uncertain
+.marks-required
+last-failure.json
+*.jsonl
+*.log
+*.pcap
+*.pcapng
+.env
+.env.*
+*.pem
+*.key
+RESTORE.md
+ROADMAP.md
+FINDINGS.md
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store

@@ -1,0 +1,48 @@
+[Unit]
+Description=Sentinel isolated posture scanner and event monitor
+Documentation=https://github.com/effjy/sentinel
+After=sentinel-daemon.service
+Requires=sentinel-daemon.service
+PartOf=sentinel-daemon.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=30
+ExecStart=/usr/local/libexec/sentinel-monitor
+Environment=SENTINEL_SCAN_INTERVAL=60
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+Restart=on-failure
+RestartSec=2
+
+# The scanner can traverse root-owned configuration, but it cannot administer
+# networking, issue NFQUEUE verdicts, load BPF, or access Sentinel's rule store.
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_AUDIT_READ
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_AUDIT_READ
+NoNewPrivileges=true
+UMask=0077
+ProtectSystem=strict
+InaccessiblePaths=/etc/sentinel /sys/fs/bpf
+ProtectHome=read-only
+ProtectControlGroups=true
+PrivateTmp=true
+PrivateDevices=true
+DevicePolicy=closed
+ProtectProc=default
+ProcSubset=all
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=~@clock @cpu-emulation @debug @keyring @module @mount @obsolete @raw-io @reboot @swap
+
+[Install]
+WantedBy=multi-user.target

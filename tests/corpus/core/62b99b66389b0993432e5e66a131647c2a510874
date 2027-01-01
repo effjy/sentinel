@@ -1,0 +1,2 @@
+RULESBEGIN	2	62
+RULE	0123456789abcdef0123456789abcdef	allow	-	tcp	0›	1	6deD

@@ -1,0 +1,203 @@
+/* The controller owns these two surfaces. File pickers keep the desktop theme. */
+@define-color canvas #0f121c;
+@define-color rail #141825;
+@define-color surface #191e2d;
+@define-color raised #22283a;
+@define-color stroke #2b3247;
+@define-color line #292f41;
+@define-color ink #f2f4fc;
+@define-color secondary #adb6cb;
+@define-color dim #98a4bd;
+@define-color iris #b2a5ff;
+@define-color aqua #60d6e7;
+@define-color positive #5fe0bb;
+@define-color negative #ff8598;
+@define-color warn #ffcb78;
+@define-color blue #82b7ff;
+
+window.sentinel, window.request {
+  background: @canvas; color: @ink; font: 14px "Lato", "Open Sans", sans-serif;
+}
+.sentinel .titlebar, .request .titlebar {
+  padding: 0; margin: 0; background: @canvas; border: none;
+  box-shadow: none; color: @ink;
+}
+.sentinel button, .request button {
+  background: @raised; color: @ink; text-shadow: none; box-shadow: none;
+  border: 1px solid #353e56; border-radius: 8px; padding: 7px 12px;
+  min-height: 18px; min-width: 16px; font-size: 13px; font-weight: 700;
+  transition: background-color 120ms, border-color 120ms;
+}
+.sentinel button:hover, .request button:hover { background: #30374e; border-color: #495370; }
+.sentinel button:active, .request button:active { background: #3b4461; }
+.sentinel button:focus-visible, .request button:focus-visible, .sentinel expander:focus-visible {
+  outline: 2px solid @iris; outline-offset: -2px;
+}
+.sentinel button:disabled, .request button:disabled { opacity: 0.53; }
+.sentinel button.primary { background: #7666e7; border-color: #8a7af4; color: white; }
+.sentinel button.primary:hover { background: #8678f4; }
+.sentinel button.flat, .request button.flat {
+  background: transparent; border-color: transparent; color: @secondary;
+}
+.sentinel button.flat:hover, .request button.flat:hover { background: @raised; color: @ink; }
+.sentinel .muted, .request .muted { color: @secondary; }
+.sentinel .caption, .request .caption { color: @dim; font-size: 13px; }
+.sentinel .small, .request .small { font-size: 12px; }
+.sentinel .mono, .request .mono { font-family: "DejaVu Sans Mono", monospace; font-size: 12px; }
+.sentinel .accent, .request .accent { color: @iris; }
+.sentinel .ok, .request .ok { color: @positive; }
+.sentinel .bad, .request .bad { color: @negative; }
+.sentinel .pending, .request .pending { color: @warn; }
+.sentinel .sky { color: @blue; }
+.sentinel .teal { color: @aqua; }
+.sentinel .eyebrow, .request .eyebrow {
+  color: @dim; font-size: 11px; font-weight: 800; letter-spacing: 1.2px;
+}
+.sentinel .rail {
+  background: @rail; border-right: 1px solid @line; min-width: 177px;
+}
+.sentinel .brand { padding-left: 19px; min-height: 74px; }
+.sentinel .wordmark { font-size: 25px; font-weight: 900; letter-spacing: -0.7px; }
+.sentinel .rail-body { padding: 0 12px 12px; }
+.sentinel .rail-group { margin: 22px 12px 7px; font-size: 10.5px; }
+.sentinel button.nav {
+  padding: 10px 12px; min-height: 20px; border: none; border-radius: 8px;
+  background: transparent; color: @secondary; font-weight: 600; font-size: 14px;
+}
+.sentinel button.nav:hover { background: #202638; color: @ink; }
+.sentinel button.nav:checked {
+  background: linear-gradient(100deg, #403777, #302a56);
+  color: #f3f0ff; font-weight: 800;
+}
+.sentinel .nav:checked image { color: #c3baff; }
+.sentinel .rail-footer { border-top: 1px solid @stroke; padding-top: 10px; }
+.sentinel .version { color: @dim; font-weight: 600; font-size: 12px; }
+.sentinel .page-bar { padding: 0 14px 0 24px; }
+.sentinel .page-name { font-size: 25px; font-weight: 800; letter-spacing: -0.6px; }
+.sentinel .status {
+  border-radius: 20px; background: @raised; color: @secondary;
+  font-weight: 700; padding: 6px 12px; font-size: 12px;
+}
+.sentinel .status.ok { color: @positive; background: #16302f; }
+.sentinel .status.bad { color: @negative; background: #381f2b; }
+.sentinel .status.pending { color: @warn; background: #362e23; }
+.sentinel .controls, .request .controls { padding: 0 0 0 10px; margin: 0; }
+.sentinel windowcontrols button, .request windowcontrols button {
+  border: none; box-shadow: none; background: none; color: @secondary;
+  padding: 0; margin: 0 2px; min-width: 28px; min-height: 28px;
+}
+.sentinel windowcontrols button > image, .request windowcontrols button > image {
+  background: none; color: @secondary; padding: 6px; border-radius: 20px;
+}
+.sentinel windowcontrols button:hover > image,
+.request windowcontrols button:hover > image { background: @raised; color: @ink; }
+.sentinel windowcontrols button.close:hover > image,
+.request windowcontrols button.close:hover > image { background: #a2364a; color: white; }
+.sentinel .page { padding: 2px 24px 22px; }
+.sentinel .panel, .request .panel {
+  background: @surface; border: 1px solid @stroke; border-radius: 14px;
+}
+.sentinel .padded, .request .padded { padding: 17px 18px; }
+.sentinel .panel-title, .request .panel-title { color: @ink; font-size: 16px; font-weight: 800; }
+.sentinel .panel-toolbar { padding: 14px 17px; border-bottom: 1px solid @line; }
+.sentinel list, .sentinel listview, .sentinel row { background: transparent; color: @ink; }
+.sentinel row { border-bottom: 1px solid @line; padding: 0; }
+.sentinel row:last-child { border: none; }
+.sentinel row:hover { background: #202639; }
+.sentinel .placeholder { padding: 24px 16px; color: @secondary; }
+.sentinel selection, .request selection { background: #544c93; color: white; }
+.sentinel scrollbar, .request scrollbar { background: transparent; border: none; }
+.sentinel scrollbar slider, .request scrollbar slider { background: #505975; border: none; }
+.sentinel scrollbar slider:hover, .request scrollbar slider:hover { background: #756ca8; }
+
+/* Overview and resource views */
+.sentinel button.metric {
+  background: @surface; border: 1px solid @stroke; border-radius: 13px;
+  padding: 15px 16px; font-size: 14px; font-weight: 400;
+}
+.sentinel button.metric:hover { background: #1f2538; border-color: #605597; }
+.sentinel .tile-icon { border-radius: 8px; padding: 6px; }
+.sentinel .tile-icon.accent { background: #342e57; }
+.sentinel .tile-icon.teal { background: #1c3948; }
+.sentinel .tile-icon.sky { background: #243653; }
+.sentinel .tile-icon.ok { background: #1c3939; }
+.sentinel .go { color: #79859e; }
+.sentinel button:hover .go { color: @iris; }
+.sentinel .metric-name { color: #d3d9e9; font-weight: 700; }
+.sentinel .metric-value { font-weight: 800; font-size: 27px; margin-top: 5px; letter-spacing: -0.4px; }
+.sentinel .legend { color: @secondary; font-weight: 700; font-size: 13px; }
+.sentinel .reading { margin: 16px 0; padding: 0 18px; }
+.sentinel .reading + .reading { border-left: 1px solid #30374d; }
+.sentinel .reading-value { font-size: 15px; font-weight: 700; }
+.sentinel button.units { padding: 3px 7px; font-size: 12px; color: @iris; }
+
+/* Session summary, outbound activity and saved rules */
+.sentinel .total { font-size: 28px; letter-spacing: -0.6px; font-weight: 800; }
+.sentinel .compact-total { font-size: 16px; }
+.sentinel .counter { padding: 1px 2px; }
+.sentinel .counter + .counter { border-top: 1px solid @stroke; padding-top: 8px; }
+.sentinel .tabs { background: @rail; border: 1px solid @stroke; border-radius: 10px; padding: 3px; }
+.sentinel .tabs button { background: transparent; border: none; color: @secondary; border-radius: 7px; padding: 6px 22px; }
+.sentinel .tabs button:hover { background: @raised; color: @ink; }
+.sentinel .tabs button:checked { background: #403777; color: #eeeaff; }
+.sentinel .search-field {
+  padding: 0 11px; border: 1px solid #343d55; border-radius: 9px;
+  background: @surface; color: @ink; font-size: 13px; box-shadow: none;
+}
+.sentinel .search-field image, .sentinel .search-field placeholder { color: @dim; }
+.sentinel .search-field:focus-within { border-color: @iris; }
+.sentinel .table-header { padding: 10px 18px; background: #1e2435; color: @secondary; font-weight: 700; font-size: 13px; }
+.sentinel .event { padding: 11px 18px; border-bottom: 1px solid @line; }
+.sentinel .event:hover { background: #202639; }
+.sentinel .badge, .request .badge { padding: 4px 10px; font-size: 12px; font-weight: 800; border-radius: 7px; }
+.sentinel .badge.allow { color: @positive; background: #183834; }
+.sentinel .badge.deny { color: @negative; background: #3b2534; }
+.sentinel .badge.rule, .request .badge.rule { color: @iris; background: #322e53; }
+.sentinel .program { color: @ink; font-weight: 700; }
+.sentinel .fw-rule-row { padding: 15px 18px; }
+.sentinel .identity { color: @dim; font-size: 13px; }
+.sentinel .identity > box > title { padding: 2px 0; color: @iris; }
+.sentinel .rule-details { padding: 8px 0; }
+.sentinel button.forget { color: @negative; }
+.sentinel button.allow, .request button.allow { color: @positive; background: #193634; border-color: #27554e; }
+.sentinel button.deny, .request button.deny { color: @negative; background: #3a2231; border-color: #603046; }
+.sentinel button.allow:hover, .request button.allow:hover { color: #a0ffe2; background: #21534a; border-color: @positive; }
+.sentinel button.deny:hover, .request button.deny:hover { color: #ffc1cb; background: #592e43; border-color: @negative; }
+
+/* Connection decision window */
+.request .request-bar { padding: 16px 16px 14px 21px; }
+.request .request-body { padding: 0 20px 18px; }
+.request .request-name { font-size: 19px; font-weight: 800; }
+.request .request-target { font-size: 17px; font-weight: 700; color: @iris; }
+.request .eyebrow { margin-top: 4px; }
+.request button { padding: 9px 10px; }
+.request checkbutton { font-size: 13px; color: @ink; }
+.request checkbutton:disabled { color: @dim; }
+
+/* Security posture */
+.sentinel button.severity-filter { background: @surface; padding: 14px; border-color: @stroke; border-radius: 12px; font-size: 14px; }
+.sentinel button.severity-filter:hover { background: @raised; border-color: #4d506b; }
+.sentinel button.severity-filter:checked { background: #272741; border-color: @iris; }
+.sentinel .severity-total { font-size: 23px; font-weight: 800; }
+.sentinel .sev-critical { color: @negative; }
+.sentinel .sev-high { color: #ffa577; }
+.sentinel .sev-medium { color: @warn; }
+.sentinel .sev-low { color: @blue; }
+.sentinel .sev-ok { color: @positive; }
+.sentinel .badge.sev-critical { background: #402635; }
+.sentinel .badge.sev-high { background: #402e2b; }
+.sentinel .badge.sev-medium { background: #393227; }
+.sentinel .badge.sev-low { background: #22354f; }
+.sentinel .badge.sev-ok { background: #1a3735; }
+.sentinel .finding > box > title { padding: 12px 14px; color: @ink; }
+.sentinel .finding > box > title > expander { margin-right: 10px; color: @secondary; }
+.sentinel .finding-body { padding: 2px 18px 16px 42px; color: @secondary; }
+.sentinel .change { padding: 13px 16px; }
+
+window.solid-csd.sentinel, window.solid-csd.request { border: 1px solid @stroke; box-shadow: none; }
+.request checkbutton check { background: @raised; border: 1px solid #515b76; box-shadow: none; }
+.request checkbutton check:checked { color: white; background: #7666e7; border-color: @iris; }
+.request .request-name { padding-bottom: 1px; }
+
+.sentinel .search-field placeholder { color: #a2adc4; opacity: 1; }
+.sentinel .identity > box > title > expander { margin-right: 5px; }

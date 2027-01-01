@@ -1,0 +1,99 @@
+#!/bin/sh
+# The only privileged part of the eBPF test workflow. The binaries must have
+# been produced first, without sudo, by `make bpf-runtime-build`. The outer
+# runner creates a disposable child cgroup; the inner runner hides the host
+# bpffs pins and exposes only that child as /sys/fs/cgroup before loading BPF.
+set -eu
+
+if [ "$(/usr/bin/id -u)" -ne 0 ]; then
+    echo "error: this runner needs root privileges (use sudo)" >&2
+    exit 1
+fi
+case "${SUDO_UID-}" in
+    ''|0|*[!0-9]*)
+        echo "error: invoke through sudo from the unprivileged build user" >&2
+        exit 1
+        ;;
+esac
+
+if [ "${1-}" = "--inside" ]; then
+    [ "$#" -eq 4 ] || { echo "error: invalid inner invocation" >&2; exit 1; }
+    test_cgroup=$2
+    test_binary=$3
+    connector=$4
+    [ -d "$test_cgroup" ] && [ -f "$test_cgroup/cgroup.procs" ] || {
+        echo "error: isolated test cgroup is unavailable" >&2
+        exit 1
+    }
+    # The test intentionally retains the host PID namespace because BPF records
+    # kernel PIDs and the runtime assertions compare them with getpid().
+    # Descendants inherit this disposable cgroup.
+    /usr/bin/printf '%s\n' "$$" > "$test_cgroup/cgroup.procs"
+    test_cgroup_name=${test_cgroup##*/}
+    /usr/bin/grep -q "/$test_cgroup_name\$" /proc/self/cgroup || {
+        echo "error: test process did not enter isolated cgroup" >&2
+        /usr/bin/cat /proc/self/cgroup >&2
+        exit 1
+    }
+    /usr/bin/mount -t bpf -o mode=0700 bpf /sys/fs/bpf
+    SENTINEL_BPF_TEST_CGROUP="$test_cgroup" \
+    SENTINEL_BPF_CONNECTOR="$connector" "$test_binary"
+    exit $?
+fi
+
+build_dir=${1:-.build/tests}
+build_dir=$(/usr/bin/realpath -e -- "$build_dir") || exit 1
+test_binary=$build_dir/sentinel-test-bpf-runtime
+connector=$build_dir/sentinel-bpf-connector
+
+validate_artifact() {
+    artifact=$1
+    [ -f "$artifact" ] && [ -x "$artifact" ] || {
+        echo "error: test artifact is not a regular executable: $artifact" >&2
+        exit 1
+    }
+    owner=$(/usr/bin/stat -Lc '%u' -- "$artifact")
+    mode=$(/usr/bin/stat -Lc '%a' -- "$artifact")
+    [ "$owner" = "$SUDO_UID" ] || {
+        echo "error: $artifact is not owned by invoking uid $SUDO_UID" >&2
+        exit 1
+    }
+    # Reject group/other write bits. Interpret the final two octal digits.
+    group_digit=${mode%?}; group_digit=${group_digit#${group_digit%?}}
+    other_digit=${mode#${mode%?}}
+    [ $((group_digit & 2)) -eq 0 ] && [ $((other_digit & 2)) -eq 0 ] || {
+        echo "error: test artifact is group/world writable: $artifact" >&2
+        exit 1
+    }
+}
+
+# Reject links at the caller-controlled names, then pin the exact inodes. The
+# second validation is against the open descriptors, closing replacement races.
+[ ! -L "$test_binary" ] && [ ! -L "$connector" ] || {
+    echo "error: test artifacts must not be symbolic links" >&2
+    exit 1
+}
+exec 3<"$test_binary"
+exec 4<"$connector"
+validate_artifact /proc/self/fd/3
+validate_artifact /proc/self/fd/4
+
+[ -f /sys/fs/cgroup/cgroup.controllers ] || {
+    echo "error: the eBPF runtime test requires cgroup v2" >&2
+    exit 1
+}
+test_cgroup="/sys/fs/cgroup/sentinel-bpf-test.$$"
+[ ! -e "$test_cgroup" ] || { echo "error: test cgroup already exists" >&2; exit 1; }
+/usr/bin/mkdir "$test_cgroup"
+cleanup() {
+    trap - EXIT HUP INT TERM
+    /usr/bin/rmdir "$test_cgroup" 2>/dev/null || true
+}
+trap cleanup EXIT HUP INT TERM
+
+# The validated descriptors cross unshare without reopening caller-controlled
+# paths. A private mount namespace prevents the test bpffs and cgroup bind from
+# changing the host view; --kill-child prevents descendants escaping cleanup.
+/usr/bin/unshare --mount --fork --kill-child \
+    --propagation private -- "$0" --inside "$test_cgroup" \
+    /proc/self/fd/3 /proc/self/fd/4

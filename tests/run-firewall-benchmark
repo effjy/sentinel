@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+
+fail() { echo "firewall benchmark: $*" >&2; exit 1; }
+[ "$(/usr/bin/id -u)" -eq 0 ] ||
+    fail "run through sudo after make firewall-benchmark-build"
+case "${SUDO_UID-}" in ''|0|*[!0-9]*) fail "missing unprivileged SUDO_UID" ;; esac
+[ "$#" -eq 2 ] ||
+    fail "usage: sudo -- tests/run-firewall-benchmark <daemon> <peer>"
+
+echo "Sentinel benchmark environment"
+echo "META collected_utc=$(/usr/bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "META kernel=$(/usr/bin/uname -srvm)"
+echo "META architecture=$(/usr/bin/uname -m)"
+if [ -r /etc/os-release ]; then
+    /usr/bin/sed -n 's/^\(ID\|VERSION_ID\|PRETTY_NAME\)=/META os_\1=/p' /etc/os-release
+fi
+if [ -x /usr/bin/lscpu ]; then
+    /usr/bin/lscpu | /usr/bin/awk -F: '
+        /^CPU\(s\):/ && !cpus++ { value=$2; sub(/^[[:space:]]+/, "", value); print "META cpu_count=" value }
+        /^Model name:/ { value=$2; sub(/^[[:space:]]+/, "", value); print "META cpu_model=" value }
+        /^Thread\(s\) per core:/ { value=$2; sub(/^[[:space:]]+/, "", value); print "META threads_per_core=" value }
+    '
+fi
+echo "META memory_kib=$(/usr/bin/awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
+echo "META compiler=$(/usr/bin/g++ --version | /usr/bin/head -1)"
+echo "META nftables=$(/usr/sbin/nft --version)"
+for package in gtk4 openssl libnetfilter_queue libmnl; do
+    version=$(/usr/bin/pkg-config --modversion "$package" 2>/dev/null || echo unavailable)
+    echo "META dependency_${package}=$version"
+done
+for setting in kernel.unprivileged_bpf_disabled kernel.yama.ptrace_scope; do
+    value=$(/usr/sbin/sysctl -n "$setting" 2>/dev/null || echo unavailable)
+    echo "META sysctl_${setting}=$value"
+done
+sentinel_version=${SENTINEL_BENCHMARK_SUBJECT_VERSION:-$(/usr/bin/sed -n 's/^#define SENTINEL_VERSION[[:space:]]*"\([^"]*\)"/\1/p' "$(/usr/bin/dirname "$0")/../src/sentinel_proto.h")}
+case "$sentinel_version" in
+    ''|*[!0-9.]*) fail "invalid benchmark subject version" ;;
+esac
+echo "META sentinel_version=$sentinel_version"
+echo "META note=Results_are_end-to-end_isolated-host_measurements_not_enforcement_thresholds"
+
+SENTINEL_RUN_BENCHMARK=1
+export SENTINEL_RUN_BENCHMARK
+exec "$(/usr/bin/dirname "$0")/run-firewall-integration" "$1" "$2"

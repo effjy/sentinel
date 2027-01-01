@@ -1,15 +1,22 @@
-// sha256.h — compact, self-contained SHA-256 (FIPS 180-4), header-only.
+// sha256.h — SHA-256 helpers for executable identity pinning.
 //
 // Warden keys each rule on the executable's path *and* the SHA-256 of its bytes,
 // so swapping the binary behind a trusted path (e.g. a trojaned /usr/bin/curl)
 // invalidates the stored verdict and forces a fresh prompt. No external crypto
-// dependency, in keeping with the rest of the toolkit.
+// The streaming primitives below retain the small reference implementation for
+// tests and constrained callers. File hashing uses OpenSSL's optimized EVP
+// implementation: executable images can be hundreds of megabytes and are
+// hashed while an NFQUEUE decision is pending.
 #pragma once
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
 #include <cstdio>
+#include <cerrno>
 #include <string>
+#include <fcntl.h>
+#include <unistd.h>
+#include <openssl/evp.h>
 
 namespace sha256 {
 
@@ -82,20 +89,53 @@ static inline void final(Ctx *c, uint8_t out[32]) {
         for (int j = 0; j < 8; ++j) out[i + j*4] = (c->state[j] >> (24 - i*8)) & 0xff;
 }
 
-// Hash a file's contents to a lowercase hex string; returns "" if unreadable.
-static inline std::string file_hex(const std::string &path) {
-    FILE *f = fopen(path.c_str(), "rb");
-    if (!f) return "";
-    Ctx c; init(&c);
-    uint8_t buf[8192];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) update(&c, buf, n);
-    fclose(f);
-    uint8_t dig[32]; final(&c, dig);
+// Hash an already-open file without changing its current offset. Keeping the
+// descriptor open lets callers verify the exact inode before and after hashing,
+// rather than racing a path that can be replaced between stat() and fopen().
+static inline std::string fd_hex(int fd) {
+    if (fd < 0) return "";
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+        EVP_MD_CTX_free(ctx);
+        return "";
+    }
+    uint8_t buf[64u << 10];
+    off_t offset = 0;
+    for (;;) {
+        const ssize_t n = pread(fd, buf, sizeof(buf), offset);
+        if (n > 0) {
+            if (EVP_DigestUpdate(ctx, buf, static_cast<size_t>(n)) != 1) {
+                EVP_MD_CTX_free(ctx);
+                return "";
+            }
+            offset += n;
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        EVP_MD_CTX_free(ctx);
+        return "";
+    }
+    uint8_t dig[EVP_MAX_MD_SIZE];
+    unsigned int dig_len = 0;
+    if (EVP_DigestFinal_ex(ctx, dig, &dig_len) != 1 || dig_len != 32) {
+        EVP_MD_CTX_free(ctx);
+        return "";
+    }
+    EVP_MD_CTX_free(ctx);
     static const char *hx = "0123456789abcdef";
     std::string out; out.reserve(64);
     for (int i = 0; i < 32; ++i) { out += hx[dig[i] >> 4]; out += hx[dig[i] & 0xf]; }
     return out;
+}
+
+// Hash a file's contents to a lowercase hex string; returns "" if unreadable.
+static inline std::string file_hex(const std::string &path) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return "";
+    const std::string result = fd_hex(fd);
+    if (close(fd) != 0) return "";
+    return result;
 }
 
 } // namespace sha256

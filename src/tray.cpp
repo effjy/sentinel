@@ -224,47 +224,61 @@ static GVariant *sni_get_prop(GDBusConnection *, const char *, const char *,
 static const GDBusInterfaceVTable SNI_VT  = { sni_method,  sni_get_prop,  nullptr, {} };
 static const GDBusInterfaceVTable MENU_VT = { menu_method, menu_get_prop, nullptr, {} };
 
-static void on_name_acquired(GDBusConnection *conn, const char *name, gpointer) {
-    // Ask the tray to start watching us. Fire-and-forget: if the watcher is
-    // gone the call simply fails and the icon won't appear.
-    g_dbus_connection_call(conn,
-        "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+static TrayStateCb g_on_state = nullptr;
+static guint g_watch = 0;
+static guint g_registration = 0;
+
+static void on_registered(GObject *source, GAsyncResult *result, gpointer data) {
+    auto *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, nullptr);
+    // A late reply from the previous desktop panel cannot confirm a new icon.
+    if (GPOINTER_TO_UINT(data) == g_registration)
+        g_on_state(reply != nullptr, g_user);
+    if (reply) g_variant_unref(reply);
+}
+
+static void panel_available(GDBusConnection *conn, const char *, const char *owner, gpointer) {
+    g_dbus_connection_call(conn, owner, "/StatusNotifierWatcher",
         "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem",
-        g_variant_new("(s)", name), nullptr,
-        G_DBUS_CALL_FLAGS_NONE, -1, nullptr, nullptr, nullptr);
+        g_variant_new("(s)", g_busname), nullptr, G_DBUS_CALL_FLAGS_NONE, 5000,
+        nullptr, on_registered, GUINT_TO_POINTER(++g_registration));
+}
+
+static void panel_missing(GDBusConnection *, const char *, gpointer) {
+    ++g_registration;
+    g_on_state(false, g_user);
+}
+
+static void on_name_acquired(GDBusConnection *conn, const char *, gpointer) {
+    if (!g_watch)
+        g_watch = g_bus_watch_name_on_connection(conn, "org.kde.StatusNotifierWatcher",
+            G_BUS_NAME_WATCHER_FLAGS_NONE, panel_available, panel_missing, nullptr, nullptr);
+}
+
+static void on_name_lost(GDBusConnection *conn, const char *name, gpointer data) {
+    if (g_watch) g_bus_unwatch_name(g_watch);
+    g_watch = 0;
+    panel_missing(conn, name, data);
 }
 
 bool tray_init(GApplication *app, const char *icon_name,
-               TrayCb on_show, TrayCb on_quit, void *user) {
-    g_on_show = on_show; g_on_quit = on_quit; g_user = user;
+               TrayCb on_show, TrayCb on_quit, TrayStateCb on_state, void *user) {
+    g_on_show = on_show; g_on_quit = on_quit; g_on_state = on_state; g_user = user;
     if (icon_name) g_snprintf(g_icon, sizeof(g_icon), "%s", icon_name);
-
-    GDBusConnection *conn = g_application_get_dbus_connection(app);
-    if (!conn) conn = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+    auto *conn = g_application_get_dbus_connection(app);
     if (!conn) return false;
 
-    // No tray running? Bail so the caller keeps normal window behaviour.
-    GVariant *owner = g_dbus_connection_call_sync(conn,
-        "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
-        "GetNameOwner", g_variant_new("(s)", "org.kde.StatusNotifierWatcher"),
-        G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NONE, 500, nullptr, nullptr);
-    if (!owner) return false;
-    g_variant_unref(owner);
-
-    GDBusNodeInfo *sni  = g_dbus_node_info_new_for_xml(SNI_XML, nullptr);
-    GDBusNodeInfo *menu = g_dbus_node_info_new_for_xml(MENU_XML, nullptr);
+    auto *sni = g_dbus_node_info_new_for_xml(SNI_XML, nullptr);
+    auto *menu = g_dbus_node_info_new_for_xml(MENU_XML, nullptr);
     if (!sni || !menu) return false;
-
-    g_dbus_connection_register_object(conn, "/StatusNotifierItem",
+    const guint icon_id = g_dbus_connection_register_object(conn, "/StatusNotifierItem",
         sni->interfaces[0], &SNI_VT, nullptr, nullptr, nullptr);
-    g_dbus_connection_register_object(conn, "/MenuBar",
+    const guint menu_id = g_dbus_connection_register_object(conn, "/MenuBar",
         menu->interfaces[0], &MENU_VT, nullptr, nullptr, nullptr);
     g_dbus_node_info_unref(sni);
     g_dbus_node_info_unref(menu);
-
+    if (!icon_id || !menu_id) return false;
     g_snprintf(g_busname, sizeof(g_busname),
                "org.kde.StatusNotifierItem-%d-1", (int)getpid());
-    g_bus_own_name_on_connection(conn, g_busname, G_BUS_NAME_OWNER_FLAGS_NONE,
-                                 on_name_acquired, nullptr, nullptr, nullptr);
-    return true;
+    return g_bus_own_name_on_connection(conn, g_busname, G_BUS_NAME_OWNER_FLAGS_NONE,
+        on_name_acquired, on_name_lost, nullptr, nullptr) != 0;
 }

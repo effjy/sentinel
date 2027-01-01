@@ -1,0 +1,51 @@
+#!/bin/sh
+# Build a complete install payload without privilege. Activation must occur
+# only after root copies the archive into private storage and verifies the
+# separately reviewed archive digest.
+set -eu
+
+fail() { echo "sentinel bundle: $*" >&2; exit 1; }
+[ "$(/usr/bin/id -u)" -ne 0 ] || fail "build the install bundle as the desktop user"
+root=$(/usr/bin/realpath -e "${1:-.}") || fail "source tree does not exist"
+version=$(/usr/bin/sed -n 's/^#define SENTINEL_VERSION[[:space:]]*"\([^"]*\)"/\1/p' \
+    "$root/src/sentinel_proto.h")
+[ -n "$version" ] || fail "cannot determine Sentinel version"
+suffix=${SENTINEL_ARTIFACT_SUFFIX-}
+case "$suffix" in
+    '') artifact_version=$version ;;
+    -*|.*|*[!A-Za-z0-9._-]*) fail "unsafe install-bundle suffix" ;;
+    *) artifact_version="$version-$suffix" ;;
+esac
+out=${2:-"$root/dist/$artifact_version"}
+/usr/bin/mkdir -p -- "$out"
+out=$(/usr/bin/realpath -e -- "$out") || fail "cannot resolve output directory"
+tmp=$(/usr/bin/mktemp -d /tmp/sentinel-install-bundle.XXXXXX)
+cleanup() {
+    case "$tmp" in /tmp/sentinel-install-bundle.*) /usr/bin/rm -rf -- "$tmp" ;; esac
+}
+trap cleanup EXIT HUP INT TERM
+payload="$tmp/payload"
+/usr/bin/mkdir -m 0700 -- "$payload"
+
+/usr/bin/make -C "$root" --no-print-directory install \
+    DESTDIR="$payload" START_SERVICE=0 SENTINEL_UID="$(/usr/bin/id -u)"
+(
+    cd "$payload"
+    /usr/bin/find . -type f ! -name MANIFEST.sha256 -print0 |
+        /usr/bin/sort -z | /usr/bin/xargs -0 /usr/bin/sha256sum > MANIFEST.sha256
+)
+/usr/bin/chmod 0600 "$payload/MANIFEST.sha256"
+
+epoch=${SOURCE_DATE_EPOCH:-0}
+case "$epoch" in ''|*[!0-9]*) fail "SOURCE_DATE_EPOCH must be a non-negative integer" ;; esac
+archive="$out/sentinel-$artifact_version-install.tar.gz"
+(
+    cd "$payload"
+    /usr/bin/tar --sort=name --mtime="@$epoch" --owner=0 --group=0 \
+        --numeric-owner --transform="s|^\.$|sentinel-install|;s|^\./|sentinel-install/|" \
+        -cf - . | /usr/bin/gzip -n > "$archive"
+)
+/usr/bin/sha256sum "$archive" > "$archive.sha256"
+echo "Prepared unprivileged install bundle: $archive"
+echo "Record and independently review this digest before privileged intake:"
+/usr/bin/cat "$archive.sha256"

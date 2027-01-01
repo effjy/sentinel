@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+tmp=$(/usr/bin/mktemp -d /tmp/sentinel-systemd-verify.XXXXXX)
+trap '/usr/bin/rm -rf -- "$tmp"' EXIT HUP INT TERM
+/usr/bin/sed 's|^ExecStart=/usr/local/sbin/sentinel-daemon$|ExecStart=/bin/true|' \
+    systemd/sentinel-daemon.service > "$tmp/sentinel-daemon.service"
+/usr/bin/sed 's|^ExecStart=/usr/local/libexec/sentinel-monitor$|ExecStart=/bin/true|' \
+    systemd/sentinel-monitor.service > "$tmp/sentinel-monitor.service"
+/usr/bin/systemd-analyze verify "$tmp/sentinel-daemon.service" "$tmp/sentinel-monitor.service"
+/usr/bin/grep -Fqx 'StateDirectory=sentinel' systemd/sentinel-daemon.service
+/usr/bin/grep -Fqx 'StateDirectoryMode=0700' systemd/sentinel-daemon.service
+/usr/bin/grep -Fqx 'ProtectSystem=strict' systemd/sentinel-daemon.service
+/usr/bin/grep -Fqx 'ProtectKernelTunables=false' systemd/sentinel-daemon.service
+/usr/bin/grep -Fqx 'ReadWritePaths=/etc/sentinel /run /sys/fs/bpf' systemd/sentinel-daemon.service
+/usr/bin/grep -Fqx 'ReadOnlyPaths=/proc/sys -/proc/sysrq-trigger -/proc/latency_stats -/proc/acpi -/proc/timer_stats /proc/fs /proc/irq /sys' systemd/sentinel-daemon.service
