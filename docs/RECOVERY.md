@@ -34,9 +34,8 @@ using its findings to assess the current state.
 ### Compatibility
 
 The historical [1.9.9 NFQUEUE correction](NFQUEUE-NFQFIX.md) is included in 2.0.1.
-The source and install artifacts have the `nfqfix` suffix while the product
-version and policy format remain 1.9.9. Kernel error replies now report their
-real error code. The `stale_verdicts` counter records recoverable missing-packet
+Only the original 1.9.9 artifacts used the `nfqfix` suffix. For 2.0.1 use
+the `maintenance` bundle. Kernel error replies report their real error code. The `stale_verdicts` counter records recoverable missing-packet
 replies; this is operational evidence, never permission to change queue bypass
 or weaken the policy.
 
@@ -253,10 +252,10 @@ unintended saved allow.
 
 The `uninstall` target runs with root privileges. Use only a reviewed, root-owned
 copy of the Makefile in a trusted directory. Never run it as root from a
-user-writable checkout. The target stops both services and removes the three Sentinel binaries,
-both units, desktop/icon/preflight files, attribution pins, and immutable policy
-map pins. A normal
-daemon stop removes the Sentinel nftables table. If the daemon had already
+user-writable checkout. The target stops both services and removes the three
+Sentinel binaries, both units, desktop and icon files, preflight files,
+attribution pins and immutable policy map pins. A normal daemon stop removes
+the Sentinel nftables table. If the daemon had already
 failed, verify with `sudo nft list table inet sentinel` and remove a confirmed
 stale table with `sudo nft delete table inet sentinel`. The target intentionally
 leaves `/etc/sentinel` intact so uninstall/reinstall does not silently destroy

@@ -16,17 +16,17 @@ If you already have the original maintenance files, you can use an
 ## 1. Check your system
 
 Sign in as the person who will answer the firewall prompts. Use the same
-**Bash** terminal throughout and stop at any failed check. Begin in a reviewed
-copy of the source tree. If you already cloned it for the preview, skip the
-clone and enter that directory.
+**Bash** terminal throughout and stop at any failed check. If needed, install Git with `sudo apt install git`.
+If you already cloned Sentinel for the preview, enter that directory
+and skip the clone. An extracted source tree with the original executable
+permissions also works.
 
 ```bash
 git clone https://github.com/effjy/sentinel.git
 cd sentinel
 ```
 
-If needed, install Git first with `sudo apt install git`. An extracted source
-tree with the original executable permissions also works.
+Review the checkout and confirm the application version before building.
 
 ```bash
 source_dir="$PWD"
@@ -122,8 +122,8 @@ separately before proceeding. Use the directory containing the four files.
 
 ```bash
 read -r -p "Absolute path to the original maintenance kit: " kit
-(cd "$kit" && sha256sum -c SHA256SUMS-2.0.1-maintenance)
-bundle="$kit/$name-install.tar.gz"
+(cd "$kit" && sha256sum -c SHA256SUMS-2.0.1-maintenance) &&
+bundle="$kit/$name-install.tar.gz" &&
 expected=214a7fd1be5b10f967e990f86e099b0c1cee1edd99b3024733b5a120a8244f03
 ```
 
@@ -189,7 +189,7 @@ prepare_sentinel() (
   sudo tar --no-same-owner --no-same-permissions -xzf "$inbox/bundle.tar.gz" -C "$inbox"
   stage="$inbox/sentinel-install"
   if ! sudo grep -Fxq "SENTINEL_ALLOW_UID=$(id -u)" "$stage/etc/sentinel/sentinel.conf"; then
-    echo "Desktop UID mismatch. Rebuild with step 3B." >&2
+    echo "Desktop UID mismatch. Rebuild with step 3A." >&2
     exit 1
   fi
   sudo "$stage/usr/local/libexec/sentinel-install-staged" --preflight-only "$stage" >&2
@@ -222,8 +222,7 @@ the application menu or run this as your normal user, without `sudo`.
 ```
 
 The window should show **Daemon connected**. In **Firewall → Rules** review
-the starter entries for DNS, DHCP and time synchronization. The installer
-contains only starter rules. Open a familiar application
+the starter entries for DNS, DHCP and time synchronization. Open a familiar application
 that needs network access. Check its name and destination, then choose
 **Allow once** if you recognize the request. Look for the decision under
 **Firewall → Activity**. Check **Posture** for the first completed scan.
@@ -277,7 +276,7 @@ You can disable the login entry in your desktop's Startup Applications panel.
 | Checksum failure | Stop. Get a fresh copy from a trusted source and confirm the digest independently. |
 | Missing module, failed preflight or NFQUEUE error | Check the kernel's nftables and NFQUEUE support and whether another program owns queue 0. Keep existing firewall rules intact. |
 | Desktop disconnected | Compare `id -u` with `sudo grep '^SENTINEL_ALLOW_UID=' /etc/sentinel/sentinel.conf`. Check step 4. Quit old instances from the tray and start `/usr/local/bin/sentinel` as that user. |
-| Missing library or incompatible executable | Check Ubuntu version and architecture, complete step 2 and use the local build in step 3B on a supported system. |
+| Missing library or incompatible executable | Check Ubuntu version and architecture, complete step 2 and use the local build in step 3A on a supported system. |
 | Networking fails after activation | Open the installed desktop app first and look for a pending prompt. Check the services and logs below. |
 
 ```bash

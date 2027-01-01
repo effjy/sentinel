@@ -82,6 +82,8 @@ LTS on amd64. If Sentinel is already installed, use the
 
 ## Explore the project
 
+[![Ubuntu build and tests](https://github.com/effjy/sentinel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/effjy/sentinel/actions/workflows/ci.yml)
+
 | Goal | Start here |
 | --- | --- |
 | Manage prompts, tray startup and reports | [User guide](docs/USAGE.md) · [Feature list](FEATURES.md) |
